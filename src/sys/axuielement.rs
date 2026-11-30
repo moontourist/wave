@@ -325,7 +325,11 @@ impl AXUIElement {
         let action = CFString::from_static_str("AXRaise");
         // SAFETY: `action` is a live CFString for the call.
         let status = unsafe { self.inner.perform_action(action.as_ref()) };
-        if status == AXError::Success {
+        // Some apps (Rex, intermittently) refuse AXRaise. Nothing can raise such a
+        // window, and a focus target is already brought front by its make-key
+        // request. Failing here would leave the focus unconfirmed until the raise
+        // manager's timeout, stalling focus-follows-mouse.
+        if status == AXError::Success || status == AXError::ActionUnsupported {
             Ok(())
         } else {
             Err(Error::Ax(status))
