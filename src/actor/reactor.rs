@@ -6436,8 +6436,10 @@ impl Reactor {
                 windows,
                 focused: self.main_window(),
                 settings: settings.ui.borders.clone(),
-                fade: Duration::try_from_secs_f64(settings.animation_duration).unwrap_or_default(),
-                curve: pop_in::bezier(settings.animation_easing),
+                fade: Duration::try_from_secs_f64(
+                    settings.animation_duration * crate::ui::border::FADE_STRETCH,
+                )
+                .unwrap_or_default(),
                 system: crate::sys::system_settings::current(),
             }
         });

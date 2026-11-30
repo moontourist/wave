@@ -31,7 +31,7 @@ use cgs::compositor::{
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_core_foundation::{CFRetained, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGError};
-use objc2_quartz_core::{CALayer, CAMediaTimingFunction, CATransaction};
+use objc2_quartz_core::{CALayer, CAMediaTimingFunction, CATransaction, kCACornerCurveContinuous};
 use parking_lot::Mutex;
 
 use crate::actor::app::WindowId;
@@ -63,6 +63,15 @@ pub struct BorderedWindow {
     pub frame: CGRect,
 }
 
+/// The color fade's timing curve as cubic bezier control points: ease-out sine, which starts at
+/// once and lands softly. Not the window easing: the spring is over in a fifth of its time, so a
+/// fade on it looks like a cut.
+const FADE_CURVE: [f32; 4] = [0.61, 1.0, 0.88, 1.0];
+
+/// How much longer a color fade takes than `animation_duration`. A fade over the length of a
+/// window move reads as abrupt next to it; a little longer reads as a glow moving over.
+pub(crate) const FADE_STRETCH: f64 = 1.15;
+
 /// Everything the borders show, sent from the reactor to the animation thread.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BorderScene {
@@ -71,8 +80,6 @@ pub struct BorderScene {
     pub settings: BorderSettings,
     /// How long a color change takes when focus moves.
     pub fade: Duration,
-    /// The fade's timing curve, as cubic bezier control points.
-    pub curve: [f32; 4],
     /// The macOS colors and accessibility settings that `system` border colors follow.
     pub system: SystemSettings,
 }
@@ -127,7 +134,7 @@ pub(crate) fn draw_focused_outline(
     let color: Retained<CGColor> = CGColor::new_generic_rgb(r, g, b, a).into();
     with_disabled_actions(|| {
         layer.setContentsScale(2.0);
-        layer.setCornerRadius(style.outer_radius());
+        round_like_windows(layer, style.outer_radius());
         layer.setBorderWidth(style.width + OVERLAP);
         layer.setBorderColor(Some(&color));
     });
@@ -320,7 +327,7 @@ impl BorderFollower {
                     Entry::Occupied(mut entry) => {
                         let border = entry.get_mut();
                         border.restyle(style);
-                        border.set_color(style.color(focused), Some((scene.fade, scene.curve)));
+                        border.set_color(style.color(focused), Some((scene.fade, FADE_CURVE)));
                         // A newly focused window is raised; keep its border just below it.
                         if focused && focus_moved {
                             border.order_below(window.wsid)?;
@@ -436,7 +443,7 @@ impl Border {
             return;
         }
         with_disabled_actions(|| {
-            self.root.setCornerRadius(style.outer_radius());
+            round_like_windows(&self.root, style.outer_radius());
             self.root.setBorderWidth(style.width + OVERLAP);
         });
         // A new width or radius changes the window's shape, so `place` must redo it.
@@ -488,7 +495,10 @@ impl Border {
         }
         let transaction = moves.transaction()?;
         if resized {
-            transaction.set_rounded_frame(&self.window, frame, style.outer_radius())?;
+            // The shape is a circular rounded rect. One with the outline's own radius would shave
+            // about a tenth of a pixel off the continuous curve; the window's smaller radius
+            // never does, and the layer leaves the extra area clear.
+            transaction.set_rounded_frame(&self.window, frame, style.radius)?;
             self.surface.set_bounds_in(transaction, bounds(frame.size));
             moves.resized = true;
         } else {
@@ -540,6 +550,16 @@ impl Moves {
 }
 
 fn bounds(size: CGSize) -> CGRect { CGRect::new(CGPoint::ZERO, size) }
+
+/// Rounds `layer`'s corners to `radius` on Apple's continuous curve, the one macOS draws window
+/// corners on. A circular arc of any radius leaves a sliver of background between the outline and
+/// the window somewhere along the corner.
+fn round_like_windows(layer: &CALayer, radius: f64) {
+    // SAFETY: an immutable Core Animation string constant, initialized when the framework loads.
+    let continuous = unsafe { kCACornerCurveContinuous };
+    layer.setCornerRadius(radius);
+    layer.setCornerCurve(continuous);
+}
 
 /// Puts border window `border` just under `target`. WindowServer orders a window against another
 /// only within one level and sub-level, so the border takes its target's in the same transaction,

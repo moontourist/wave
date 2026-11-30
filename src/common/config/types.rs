@@ -652,7 +652,7 @@ pub struct BorderSettings {
     #[serde(default = "default_border_width")]
     pub width: f64,
     /// The corner radius of the windows it outlines, in points. The outline's inside edge
-    /// follows this curve.
+    /// follows this curve, on Apple's continuous corner curve. 16.4 is macOS 27's, measured.
     #[serde(default = "default_border_radius")]
     pub radius: f64,
     /// The focused window's outline color, as `#rrggbb` or `#rrggbbaa`, or `system` for the
@@ -682,7 +682,7 @@ impl Default for BorderSettings {
 }
 
 fn default_border_width() -> f64 { 2.0 }
-fn default_border_radius() -> f64 { 12.0 }
+fn default_border_radius() -> f64 { 16.4 }
 fn default_border_active_color() -> String { crate::sys::system_settings::SYSTEM_COLOR.into() }
 fn default_border_inactive_color() -> String { crate::sys::system_settings::SYSTEM_COLOR.into() }
 

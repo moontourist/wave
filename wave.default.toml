@@ -257,14 +257,15 @@ thickness = 28.0
 spacing = 0.0
 
 # An outline around each window, moving with it. The focused window's outline is in the active
-# color; as focus moves, the outlines fade between the two colors over animation_duration.
+# color; as focus moves, the outlines fade between the two colors over animation_duration, taking a little longer and easing out softly.
 [settings.ui.borders]
 # draw the border (defaults to off)
 enabled = true
 # outline width (in points)
 width = 2.0
-# corner radius of the windows it outlines (in points); the outline's inside edge follows it
-radius = 12.0
+# corner radius of the windows it outlines (in points), on the continuous curve macOS draws
+# window corners on; the outline's inside edge follows it. 16.4 matches macOS 27, measured
+radius = 16.4
 # outline color for the focused window, as "#rrggbb" or "#rrggbbaa" (Kanagawa springBlue)
 active_color = "#7fb4ca"
 # outline color for the other windows
