@@ -4,6 +4,33 @@ All notable changes to wave are listed here. The format follows [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-16
+
+### Added
+- `wave-cli query metrics` reports interactive frame counts, Accessibility setter latency and combined resize costs by app.
+- Optional `adaptive_resize` and experimental `composited_resize` settings let you compare reduced resize traffic and captured split transitions. Both are off by default. Adaptive pacing responds to the combined time spent moving and resizing windows in one app. Snapshot playback requires Screen Recording and currently targets only two adjacent tiles with a moving split. In local tests these transitions used live resizing.
+- `scripts/benchmark-motion.py` measures time to first movement, settling and exact landing for swaps and reversals with two temporary AppKit windows. `PERFORMANCE.md` documents the review, test protocol, and initial results.
+
+### Changed
+- The default animation duration is 220 ms. Existing explicit durations still apply. Wave skips redundant pixel positions and unchanged final sizes, and updates only the borders that moved.
+- Tiles move and resize together during layout changes. Workspace switches are instant. Sending a focused tile to a hidden workspace fades its cached image in the direction of travel.
+- New windows grow from closer to their final size. Closing windows start shrinking as soon as Wave detects the close.
+- The bundled configuration enables spring motion and uses the Mac’s accent and window edge colors. Auto frame pacing follows each display independently, including when its refresh rate changes. Explicit frame rates still apply to tile motion.
+- Wave indexes moving tiles when their destinations change, reuses pending frame storage, and collects timing data once per app batch. It avoids a second layout calculation when the scrolling viewport stays put.
+- The README includes a dwindle-style BSP setup, release installation instructions, and guidance for measuring motion. The dimmer example and configuration derive macro use simpler conversions and documentation parsing. Rust documentation links for the tree and run loop now resolve correctly.
+- BSP splits use stack storage for size constraints. Directional navigation walks the tree directly. Other tiled layouts share a solver with fewer temporary allocations.
+
+### Fixed
+- Interrupted springs carry resize velocity, and unrelated layout commands preserve each moving group's deadline. Grabbing a moving tile anchors the drag to its last presented frame. A delayed cancellation can no longer erase the first drag update.
+- Borders follow the window bounds that macOS reports, including through slow app resizes and the final frame. Repeated notifications share a single pending wake.
+- Unequal tile swaps follow the configured easing curve, preserving the spring’s quick start and velocity through reversals.
+- A layout change or window send immediately after a workspace switch can animate again. Auto pacing skips stale and duplicate display callbacks. A new command during motion preserves the fallback timer.
+- Sending a window to another workspace while it opens cancels the pending animation so it cannot reappear on the original workspace.
+- Startup validates the same settings as reload and reports configuration errors with the file path. Invalid timing values cannot reach the animation clock through a config file.
+- Turning off close animations releases the cached window image. Disabled borders skip frame collection and the border thread. Cancelling the last animation releases its app handles from the frame batch.
+- The Layouts inspector fits compact windows, Settings search has a distinct accessibility label, and Overview duration stays editable when decorative fades are off.
+- Screen Recording guidance covers window animations as well as previews. Cyclic direction steps handle empty rows and large indices.
+
 ## [0.2.0] - 2026-11-30
 
 ### Added
@@ -46,6 +73,7 @@ wave's first release. It starts from [rift](https://github.com/acsandmann/rift) 
 - `wave service restart` no longer leaves the service stopped when the service file has changed.
 - No panics outside tests: unexpected input becomes an error or a logged fallback. Every `unsafe` block does one thing and documents why it's sound.
 
-[Unreleased]: https://github.com/moontourist/wave/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/moontourist/wave/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/moontourist/wave/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/moontourist/wave/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/moontourist/wave/releases/tag/v0.1.0
