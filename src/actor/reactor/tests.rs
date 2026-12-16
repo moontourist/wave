@@ -12401,3 +12401,34 @@ fn presentation_inventory_tracks_visibility_without_forgetting_layout() {
         assert!(!reactor.state.windows.contains_window(wid));
     }
 }
+
+#[test]
+fn disabling_close_motion_releases_the_capture_worker() {
+    let mut reactor = test_reactor();
+    reactor.config.settings.window_open_close_animation = false;
+    reactor.closer = Some(pop_in::Closer::spawn());
+    reactor.handle_event(space_state_event(Vec::new(), Vec::new()));
+    assert!(reactor.closer.is_none(), "disabled capture still has a sender");
+}
+
+#[test]
+fn sending_a_popping_window_to_another_workspace_cancels_its_landing() {
+    let (mut apps, mut reactor) = test_context();
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let space = SpaceId::new(1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    let wid = WindowId::new(1, 1);
+    let tile = apps.windows[&wid].frame;
+    let cancelled = reactor.pop_ins.begin(wid, tile);
+    reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
+        workspace: WorkspaceSelector::Index(1),
+        follow: false,
+        window_id: Some(1),
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    assert!(
+        *cancelled.lock(),
+        "a late landing would resurrect the sent window"
+    );
+    assert_ne!(apps.windows[&wid].frame, tile);
+}

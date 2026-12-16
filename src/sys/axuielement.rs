@@ -5,13 +5,12 @@ use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
 
-use cgs::compositor::G_CONNECTION;
 use objc2_application_services::{AXError, AXUIElement as RawAXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize, ConcreteType,
 };
 
-use super::skylight::CGSGetWindowBounds;
+use super::window_server;
 use crate::actor::app::WindowId;
 use crate::sys::app::pid_t;
 
@@ -223,14 +222,7 @@ impl AXUIElement {
     }
 
     pub fn fframe(&self, wid: WindowId) -> Result<CGRect> {
-        let mut frame = CGRect::default();
-        // SAFETY: G_CONNECTION is the process's SkyLight connection, and `frame` is a live local.
-        let result = unsafe { CGSGetWindowBounds(*G_CONNECTION, wid.idx.get(), &mut frame) };
-        if result == 0 {
-            Ok(frame)
-        } else {
-            Err(Error::Ax(AXError(result)))
-        }
+        window_server::window_bounds(wid.into()).map_err(|code| Error::Ax(AXError(code)))
     }
 
     pub fn role(&self) -> Result<String> {

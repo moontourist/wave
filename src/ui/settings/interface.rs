@@ -276,9 +276,6 @@ pub(super) fn overview(ui: Ui, model: &Rc<Model>) -> Page {
         |s| &s.settings.ui.mission_control,
         |s| &mut s.settings.ui.mission_control,
     );
-    f.enabled(&duration, |s| {
-        s.settings.ui.mission_control.enabled && s.settings.ui.mission_control.fade_enabled
-    });
     f.finish(
         SettingsPage::new(&ui, "")
             .section(visibility)
@@ -293,9 +290,9 @@ pub(super) fn overview(ui: Ui, model: &Rc<Model>) -> Page {
 
 fn screen_recording_status() -> &'static str {
     if CGPreflightScreenCaptureAccess() {
-        "Screen Recording access is granted. Window previews are available."
+        "Screen Recording access is granted for previews and window animations."
     } else {
-        "Window previews require Screen Recording access. Allow Wave in System Settings > Privacy & Security > Screen Recording, then reopen Overview. macOS may require restarting Wave."
+        "For previews, opening and closing animations, and experimental captured resizes, allow Wave in System Settings > Privacy & Security > Screen Recording. You may need to restart Wave."
     }
 }
 

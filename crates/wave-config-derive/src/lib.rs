@@ -52,12 +52,11 @@ fn docs(attrs: &[syn::Attribute]) -> String {
         .iter()
         .filter(|a| a.path().is_ident("doc"))
         .filter_map(|a| {
-            if let syn::Meta::NameValue(value) = &a.meta {
-                if let syn::Expr::Lit(value) = &value.value {
-                    if let syn::Lit::Str(value) = &value.lit {
-                        return Some(value.value().trim().to_owned());
-                    }
-                }
+            if let syn::Meta::NameValue(value) = &a.meta
+                && let syn::Expr::Lit(value) = &value.value
+                && let syn::Lit::Str(value) = &value.lit
+            {
+                return Some(value.value().trim().to_owned());
             }
             None
         })

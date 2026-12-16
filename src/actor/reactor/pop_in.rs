@@ -23,6 +23,8 @@
 //! its tile size, a capture or overlay error) falls back to placing the window
 //! directly, so a pop-in can make a window late but never lost.
 
+pub(super) mod resize;
+
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -35,9 +37,14 @@ use cgs::compositor::{
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2_core_foundation::{CFArray, CFRetained, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor, CGDataProvider, CGImage, CGPreflightScreenCaptureAccess};
+use objc2_core_graphics::{
+    CGColor, CGDataProvider, CGError, CGGetDisplaysWithPoint, CGImage,
+    CGPreflightScreenCaptureAccess,
+};
+use objc2_foundation::{NSNumber, NSObjectProtocol, NSString, NSValue};
 use objc2_quartz_core::{
-    CALayer, CAMediaTimingFunction, CATransaction, CATransform3D, kCAGravityTopLeft,
+    CABasicAnimation, CAFrameRateRange, CALayer, CAMediaTiming, CAMediaTimingFunction,
+    CATransform3D, NSValueCATransform3DAdditions, kCAGravityTopLeft,
 };
 use parking_lot::Mutex;
 use tracing::{debug, warn};
@@ -61,18 +68,18 @@ const FRAME_POLL: Duration = Duration::from_millis(8);
 /// How long a new window gets to draw where it opened before the pop-in gives up on it.
 const FIRST_DRAW: Duration = Duration::from_millis(150);
 /// A new window's picture starts at this fraction of its tile, and a closing one shrinks to it.
-const POP_SCALE: f64 = 0.85;
+const POP_SCALE: f64 = 0.92;
 /// The shortest a pop-in runs, as a share of the animation duration. It lasts until the
 /// neighbors' slide ends, but getting the picture ready can eat into that.
-const MIN_POP_SHARE: f64 = 0.6;
+const MIN_POP_SHARE: f64 = 0.75;
 /// The share of a pop-in its fade-in takes; the growing takes all of it.
-const FADE_IN_SHARE: f64 = 0.4;
+const FADE_IN_SHARE: f64 = 0.55;
 /// How long the picture's outline stays over the window's real border while that is drawn.
-const BORDER_HANDOFF: Duration = Duration::from_millis(100);
+const BORDER_HANDOFF: Duration = Duration::from_millis(32);
 /// How long the picture waits for the window to land in its tile before leaving anyway.
 const LAND_TIMEOUT: Duration = Duration::from_secs(1);
 /// The picture's cross-fade into the real window.
-const FADE_OUT: Duration = Duration::from_millis(80);
+const FADE_OUT: Duration = Duration::from_millis(60);
 /// Capture at full backing resolution, ignoring the window's clip shape: the
 /// opening picture stands in for the real window, so it must be sharp.
 const CAPTURE_OPTIONS: u32 = (1 << 11) | (1 << 8);
@@ -84,9 +91,33 @@ const CLOSE_CAPTURE_OPTIONS: u32 = (1 << 11) | (1 << 9);
 const BGRA: u32 = 0x2002;
 /// Refresh the closing picture once focus has rested this long, so sweeping the
 /// mouse across windows (focus follows mouse) costs one capture, not one per window.
-const WATCH_DEBOUNCE: Duration = Duration::from_millis(150);
-/// A closed window's picture holds its spot at most this long, waiting for the neighbors' slide.
-const COVER_TIMEOUT: Duration = Duration::from_millis(300);
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// A workspace send moves in the direction of the destination in the workspace list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Departure {
+    Close,
+    Earlier,
+    Later,
+}
+
+impl Departure {
+    fn transform(self, height: f64) -> CATransform3D {
+        // Stay inside the overlay's bounds even for a very short tile.
+        let scale = match self {
+            Self::Close => POP_SCALE,
+            Self::Earlier | Self::Later => 0.84,
+        };
+        let travel = (height * (1.0 - scale) * 0.5).min(52.0);
+        let mut transform = CATransform3D::new_scale(scale, scale, 1.0);
+        transform.m42 = match self {
+            Self::Close => 0.0,
+            Self::Earlier => -travel,
+            Self::Later => travel,
+        };
+        transform
+    }
+}
 
 /// Reactor-side bookkeeping: which windows just opened, and which are popping in.
 #[derive(Default, Debug)]
@@ -302,7 +333,14 @@ impl Job {
             HideCorner::BottomRight,
             &self.screens,
         );
-        self.write(parked, self.park_txid);
+        {
+            // A workspace send must order its final write after any parking write.
+            let cancelled = self.cancelled.lock();
+            if *cancelled {
+                return true;
+            }
+            self.write(parked, self.park_txid);
+        }
         // The overlay starts out shrunk and see-through, so making it now shows nothing.
         let overlay = match Overlay::new(
             self.target,
@@ -332,7 +370,12 @@ impl Job {
             .slide_ends
             .saturating_duration_since(Instant::now())
             .max(self.duration.mul_f64(MIN_POP_SHARE));
-        overlay.animate(1.0, 1.0, duration, self.easing);
+        overlay.animate(
+            CATransform3D::new_scale(1.0, 1.0, 1.0),
+            1.0,
+            duration,
+            self.easing,
+        );
         if !self.sleep_unless_interrupted(duration) || !self.place_unless_cancelled() {
             // Closed or taken back mid-flight: drop the picture now, leave the window be.
             debug!(wid = ?self.wid, "pop-in cut short");
@@ -564,6 +607,56 @@ impl Picture {
     }
 }
 
+/// Resolve the tile's own display once on the overlay worker. Variable-rate
+/// displays without a nominal mode keep Core Animation's system preference.
+fn overlay_rate(target: CGRect) -> Option<CAFrameRateRange> {
+    let mut display = 0;
+    let mut count = 0;
+    // SAFETY: the two output slots hold one display ID and one count.
+    let result = unsafe { CGGetDisplaysWithPoint(target.mid(), 1, &mut display, &mut count) };
+    if result != CGError::Success || count == 0 {
+        return None;
+    }
+    let fps = super::animation::display_period(display)?.as_secs_f32().recip();
+    Some(CAFrameRateRange::new(30_f32.min(fps), fps, fps))
+}
+
+fn layer_animation(
+    key: &NSString,
+    duration: f64,
+    [x1, y1, x2, y2]: [f32; 4],
+    rate: Option<CAFrameRateRange>,
+) -> Retained<CABasicAnimation> {
+    let animation = CABasicAnimation::animationWithKeyPath(Some(key));
+    animation.setDuration(duration);
+    animation.setTimingFunction(Some(&CAMediaTimingFunction::functionWithControlPoints(
+        x1, y1, x2, y2,
+    )));
+    if let Some(rate) = rate
+        && animation.respondsToSelector(objc2::sel!(setPreferredFrameRateRange:))
+    {
+        animation.setPreferredFrameRateRange(rate);
+    }
+    animation
+}
+
+fn animate_transform(
+    tile: &CALayer,
+    transform: CATransform3D,
+    duration: Duration,
+    easing: AnimationEasing,
+    rate: Option<CAFrameRateRange>,
+) {
+    let key = NSString::from_str("transform");
+    let animation = layer_animation(&key, duration.as_secs_f64(), bezier(easing), rate);
+    // SAFETY: valueWithCATransform3D boxes a plain CATransform3D.
+    let from = unsafe { NSValue::valueWithCATransform3D(tile.transform()) };
+    // SAFETY: the transform key expects a boxed CATransform3D.
+    unsafe { animation.setFromValue(Some(&from)) };
+    tile.setTransform(transform);
+    tile.addAnimation_forKey(&animation, Some(&key));
+}
+
 /// A wave-owned window over a tile that shows a window's captured picture, with the window's
 /// outline around it when borders are on.
 struct Overlay {
@@ -572,6 +665,7 @@ struct Overlay {
     window: CgsWindow,
     /// The picture and its outline, scaled and faded together about the tile's center.
     tile: Retained<CALayer>,
+    rate: Option<CAFrameRateRange>,
 }
 
 impl Overlay {
@@ -632,47 +726,58 @@ impl Overlay {
         let surface = WindowSurface::new(window.id(), bounds, &root)?;
         surface.flush();
         window.order_above(above.map(|id| id.as_u32()))?;
-        Ok(Self { surface, window, tile })
+        Ok(Self {
+            surface,
+            window,
+            tile,
+            rate: overlay_rate(target),
+        })
     }
 
     /// Scales and fades the picture and its outline on the GPU, which runs the motion.
-    fn animate(&self, scale: f64, opacity: f32, duration: Duration, easing: AnimationEasing) {
-        let [x1, y1, x2, y2] = bezier(easing);
-        CATransaction::begin();
-        CATransaction::setAnimationDuration(duration.as_secs_f64());
-        CATransaction::setAnimationTimingFunction(Some(
-            &CAMediaTimingFunction::functionWithControlPoints(x1, y1, x2, y2),
-        ));
-        self.tile.setTransform(CATransform3D::new_scale(scale, scale, 1.0));
-        // Fading in finishes early, so whatever the neighbors uncover never shows through.
-        let fade_share = if opacity > 0.0 { FADE_IN_SHARE } else { 1.0 };
-        CATransaction::begin();
-        CATransaction::setAnimationDuration(duration.as_secs_f64() * fade_share);
-        self.tile.setOpacity(opacity);
-        CATransaction::commit();
-        CATransaction::commit();
+    fn animate(
+        &self,
+        transform: CATransform3D,
+        opacity: f32,
+        duration: Duration,
+        easing: AnimationEasing,
+    ) {
+        // Commit the model values together. Explicit animations interpolate
+        // from the old values to those targets at the same preferred cadence.
+        with_disabled_actions(|| {
+            animate_transform(&self.tile, transform, duration, easing, self.rate);
+            // Finish fading in early so the neighbors never uncover the desktop.
+            let share = if opacity > 0.0 { FADE_IN_SHARE } else { 1.0 };
+            self.fade(opacity, duration.as_secs_f64() * share);
+        });
         self.surface.flush();
     }
 
+    fn fade(&self, opacity: f32, seconds: f64) {
+        let key = NSString::from_str("opacity");
+        let animation = layer_animation(&key, seconds, [0.25, 0.1, 0.45, 1.0], self.rate);
+        // SAFETY: the opacity key expects a boxed float.
+        unsafe { animation.setFromValue(Some(&NSNumber::new_f32(self.tile.opacity()))) };
+        self.tile.setOpacity(opacity);
+        self.tile.addAnimation_forKey(&animation, Some(&key));
+    }
+
     fn fade_out(&self, duration: Duration) {
-        CATransaction::begin();
-        CATransaction::setAnimationDuration(duration.as_secs_f64());
-        self.tile.setOpacity(0.0);
-        CATransaction::commit();
+        with_disabled_actions(|| self.fade(0.0, duration.as_secs_f64()));
         self.surface.flush();
     }
 }
 
 enum CloseMsg {
     Watch(WindowId),
-    Closed {
+    Depart {
+        departure: Departure,
         wid: WindowId,
         frame: CGRect,
         duration: Duration,
         easing: AnimationEasing,
         outline: Option<BorderSettings>,
     },
-    SlideStarted,
 }
 
 /// Keeps one picture of the focused tiled window, so it can shrink away when it closes.
@@ -703,10 +808,12 @@ impl Closer {
         _ = self.tx.send(CloseMsg::Watch(wid));
     }
 
-    /// Shrinks `wid`'s picture away from `frame`, if the picture is of `wid`. The picture
-    /// carries the focused window's outline when `outline` is set.
-    pub(super) fn closed(
+    pub(super) fn watched_window(&self) -> Option<WindowId> { self.watched.map(|(wid, _)| wid) }
+
+    /// Reuses the focused window's cached image for a close or workspace send.
+    pub(super) fn depart(
         &mut self,
+        departure: Departure,
         wid: WindowId,
         frame: CGRect,
         duration: Duration,
@@ -716,7 +823,8 @@ impl Closer {
         if self.watched.is_some_and(|(w, _)| w == wid) {
             self.watched = None;
         }
-        _ = self.tx.send(CloseMsg::Closed {
+        _ = self.tx.send(CloseMsg::Depart {
+            departure,
             wid,
             frame,
             duration,
@@ -724,9 +832,6 @@ impl Closer {
             outline,
         });
     }
-
-    /// The neighbors started sliding: a closed window's picture now shrinks with them.
-    pub(super) fn slide_started(&self) { _ = self.tx.send(CloseMsg::SlideStarted); }
 }
 
 fn run_closer(rx: crossbeam_channel::Receiver<CloseMsg>) {
@@ -734,11 +839,13 @@ fn run_closer(rx: crossbeam_channel::Receiver<CloseMsg>) {
     let mut picture: Option<(WindowId, CFRetained<CGImage>)> = None;
     // The focused window to capture once focus has rested until the deadline.
     let mut pending: Option<(WindowId, Instant)> = None;
-    let mut covering: Option<Cover> = None;
+    // Core Animation owns the motion. Keep at most one surface alive until
+    // it finishes, without sleeping through the next focus or close event.
+    let mut fading: Option<(Instant, Overlay)> = None;
     loop {
         let deadline = [
             pending.map(|(_, at)| at),
-            covering.as_ref().map(|c| c.deadline),
+            fading.as_ref().map(|(end, _)| *end),
         ]
         .into_iter()
         .flatten()
@@ -757,12 +864,7 @@ fn run_closer(rx: crossbeam_channel::Receiver<CloseMsg>) {
             Err(RecvTimeoutError::Disconnected) => {}
             Err(RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
-                if covering.as_ref().is_some_and(|c| c.deadline <= now) {
-                    debug!("close slide never came; shrinking anyway");
-                    if let Some(cover) = covering.take() {
-                        cover.shrink();
-                    }
-                }
+                fading.take_if(|(end, _)| *end <= now);
                 if let Some((wid, _)) = pending.take_if(|(_, at)| *at <= now) {
                     let wsid = WindowServerId::new(wid.idx.get());
                     picture = CGPreflightScreenCaptureAccess()
@@ -773,7 +875,8 @@ fn run_closer(rx: crossbeam_channel::Receiver<CloseMsg>) {
                 }
             }
             Ok(CloseMsg::Watch(wid)) => pending = Some((wid, Instant::now() + WATCH_DEBOUNCE)),
-            Ok(CloseMsg::Closed {
+            Ok(CloseMsg::Depart {
+                departure,
                 wid,
                 frame,
                 duration,
@@ -781,65 +884,28 @@ fn run_closer(rx: crossbeam_channel::Receiver<CloseMsg>) {
                 outline,
             }) => {
                 pending.take_if(|(w, _)| *w == wid);
-                if let Some(cover) = covering.take() {
-                    cover.shrink();
-                }
-                match picture.take_if(|(w, _)| *w == wid) {
-                    Some((_, image)) => {
-                        covering = Cover::new(frame, &image, outline.as_ref(), duration, easing);
+                if let Some((_, image)) = picture.take_if(|(w, _)| *w == wid) {
+                    let picture = Picture {
+                        image,
+                        size: frame.size,
+                        background: None,
+                    };
+                    match Overlay::new(frame, Some(&picture), outline.as_ref(), None, Start::Shown)
+                    {
+                        Ok(overlay) => {
+                            overlay.animate(
+                                departure.transform(frame.size.height),
+                                0.0,
+                                duration,
+                                easing,
+                            );
+                            fading = Instant::now().checked_add(duration).map(|end| (end, overlay));
+                        }
+                        Err(error) => debug!(?error, "departure overlay unavailable"),
                     }
-                    None => debug!(?wid, "close not animated: no picture of this window"),
-                }
-            }
-            Ok(CloseMsg::SlideStarted) => {
-                if let Some(cover) = covering.take() {
-                    debug!("close picture shrinking with the neighbors' slide");
-                    cover.shrink();
                 }
             }
         });
-    }
-}
-
-/// A closed window's picture, holding its spot at full size until the neighbors move.
-struct Cover {
-    overlay: Overlay,
-    duration: Duration,
-    easing: AnimationEasing,
-    /// Shrink by now even if no slide starts (the last window on a workspace closed).
-    deadline: Instant,
-}
-
-impl Cover {
-    fn new(
-        frame: CGRect,
-        image: &CFRetained<CGImage>,
-        outline: Option<&BorderSettings>,
-        duration: Duration,
-        easing: AnimationEasing,
-    ) -> Option<Self> {
-        let picture = Picture {
-            image: image.clone(),
-            size: frame.size,
-            background: None,
-        };
-        match Overlay::new(frame, Some(&picture), outline, None, Start::Shown) {
-            Ok(overlay) => Some(Self {
-                overlay,
-                duration,
-                easing,
-                deadline: Instant::now() + COVER_TIMEOUT,
-            }),
-            Err(error) => {
-                debug!(?error, "close animation skipped: overlay failed");
-                None
-            }
-        }
-    }
-
-    fn shrink(self) {
-        self.overlay.animate(POP_SCALE, 0.0, self.duration, self.easing);
-        thread::sleep(self.duration);
     }
 }
 
@@ -887,6 +953,73 @@ mod tests {
     }
 
     fn rect(x: f64) -> CGRect { CGRect::new(CGPoint::new(x, 0.0), CGSize::new(100.0, 100.0)) }
+
+    #[test]
+    fn overlay_transform_and_fade_request_the_target_display_rate() {
+        autoreleasepool(|_| {
+            for key in ["transform", "opacity"] {
+                let rate = CAFrameRateRange::new(30., 240., 240.);
+                let animation = layer_animation(
+                    &NSString::from_str(key),
+                    0.22,
+                    bezier(AnimationEasing::Spring),
+                    Some(rate),
+                );
+                assert_eq!(animation.duration(), 0.22);
+                if animation.respondsToSelector(objc2::sel!(preferredFrameRateRange)) {
+                    assert_eq!(animation.preferredFrameRateRange().preferred, 240.);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn only_sending_the_watched_window_to_a_hidden_workspace_queues_an_exit() {
+        use crate::actor::reactor::testing;
+        use crate::common::config::WorkspaceSelector;
+        use crate::layout_engine::LayoutCommand;
+        let (mut apps, mut reactor) = testing::test_context();
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        apps.make_app_and_settle_on_screen(
+            &mut reactor,
+            screen,
+            space,
+            1,
+            testing::make_windows(2),
+        );
+        reactor.config.settings.animate = true;
+        reactor.config.settings.window_open_close_animation = true;
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let frame = apps.windows[&wid(1)].frame;
+        reactor.closer = Some(Closer {
+            tx,
+            watched: Some((wid(1), frame)),
+        });
+        for (window_id, workspace) in [(1, 0), (2, 1), (1, 1)] {
+            reactor.dispatch_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
+                workspace: WorkspaceSelector::Index(workspace),
+                window_id: Some(window_id),
+                follow: false,
+            });
+        }
+        assert!(matches!(rx.try_recv(), Ok(CloseMsg::Depart {
+            wid: id, departure: Departure::Later, frame: old, ..
+        }) if id == wid(1) && old == frame));
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn sends_move_toward_the_workspace_without_clipping_and_closes_stay_centered() {
+        for height in [60., 400., 2000.] {
+            let up = Departure::Earlier.transform(height);
+            let down = Departure::Later.transform(height);
+            assert!(up.m42 < 0. && down.m42 > 0.);
+            assert_eq!(up.m42, -down.m42);
+            assert!(down.m42 + down.m22 * height / 2. <= height / 2.);
+            assert_eq!(Departure::Close.transform(height).m42, 0.);
+        }
+    }
 
     #[test]
     fn a_created_window_is_a_candidate_exactly_once() {

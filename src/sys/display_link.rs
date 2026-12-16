@@ -80,20 +80,12 @@ pub struct DisplayLink {
 
 impl DisplayLink {
     pub fn for_display(display: u32, wake: Sender<()>) -> Self {
-        Self::create(
-            display,
-            move || {
-                let _ = wake.try_send(());
-            },
-            false,
-        )
+        Self::for_display_callback(display, move || {
+            let _ = wake.try_send(());
+        })
     }
 
     pub fn for_display_callback(display: u32, wake: impl Fn() + Send + Sync + 'static) -> Self {
-        Self::create(display, wake, true)
-    }
-
-    fn create(display: u32, wake: impl Fn() + Send + Sync + 'static, high_refresh: bool) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(State {
             wake: Box::new(wake),
@@ -104,8 +96,8 @@ impl DisplayLink {
         });
         queue::main().after_f_s(
             Time::NOW,
-            (id, display, state.clone(), high_refresh),
-            |(id, display, state, high_refresh)| {
+            (id, display, Arc::clone(&state)),
+            |(id, display, state)| {
                 if state.cancelled.load(Ordering::Acquire) {
                     return;
                 }
@@ -132,8 +124,11 @@ impl DisplayLink {
                 // SAFETY: The screen responds to this selector, checked above, and `tick:` is a
                 // method DisplayLinkTarget defines.
                 let link = unsafe { screen.displayLinkWithTarget_selector(&target, sel!(tick:)) };
-                if high_refresh {
-                    let fps = screen.maximumFramesPerSecond() as f32;
+                // Keep window and overview motion on the same per-screen cadence.
+                if let Ok(rate) = u16::try_from(screen.maximumFramesPerSecond())
+                    && rate > 0
+                {
+                    let fps = f32::from(rate);
                     link.setPreferredFrameRateRange(CAFrameRateRange::new(
                         30_f32.min(fps),
                         fps,

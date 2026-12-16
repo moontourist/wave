@@ -348,7 +348,8 @@ impl LayoutManager {
         if reactor.refreshes_blocked() {
             return Ok(false);
         }
-        let layout = Self::calculate_layout(reactor, space_scope);
+        let mut layout = Self::calculate_layout(reactor, space_scope);
+        let mut changed = false;
         // Finish the logical scrolling viewport here, without queueing a second
         // animation behind the overview's own transition.
         for &(space, _) in &layout {
@@ -359,12 +360,16 @@ impl LayoutManager {
                     &mut workspace.layout_system
                 && let Some((mut camera, _)) = system.presentation(layout)
             {
+                let offset = camera.offset();
                 camera.finish();
+                changed |= camera.offset() != offset;
                 system
                     .commit_presented_viewport(layout, &camera.snapshot(std::time::Instant::now()));
             }
         }
-        let layout = Self::calculate_layout(reactor, space_scope);
+        if changed {
+            layout = Self::calculate_layout(reactor, space_scope);
+        }
         Self::apply_layout(reactor, layout, false, false, true, force_frames)
     }
 

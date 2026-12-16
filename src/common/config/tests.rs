@@ -557,8 +557,8 @@ fn default_document_is_the_canonical_template() {
 fn scalar_edit_preserves_all_other_source_bytes_and_rolls_back_invalid_edits() {
     let original = include_str!("../../../wave.default.toml")
         .replace(
-            "animation_duration = 0.3",
-            "animation_duration = 0.3 # my timing",
+            "animation_duration = 0.22",
+            "animation_duration = 0.22 # my timing",
         )
         .replace("\n[keys]\n", "\n# custom key documentation\n[keys]\n");
     let mut document = ConfigDocument::parse(&original).unwrap();
@@ -566,7 +566,7 @@ fn scalar_edit_preserves_all_other_source_bytes_and_rolls_back_invalid_edits() {
     assert_eq!(runtime.settings.animation_duration, 0.2);
     assert_eq!(
         document.to_string(),
-        original.replace("animation_duration = 0.3", "animation_duration = 0.2")
+        original.replace("animation_duration = 0.22", "animation_duration = 0.2")
     );
     let saved = document.to_string();
     assert!(document.update(|source| source.settings.animation_duration = -1.0).is_err());
@@ -1129,4 +1129,48 @@ fn border_colors_parse_and_bad_ones_fail_validation() {
     let mut cfg = Config::default();
     cfg.settings.ui.borders.active_color = "blue".into();
     assert!(cfg.validate().iter().any(|issue| issue.contains("ui.borders.active_color")));
+}
+
+#[test]
+fn animation_timing_rejects_unusable_values_on_disk_and_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    for (key, value) in [
+        ("animation_duration", "nan"),
+        ("animation_duration", "inf"),
+        ("animation_duration", "1e100"),
+        ("animation_fps", "nan"),
+        ("animation_fps", "inf"),
+        ("animation_fps", "1e20"),
+        ("animation_fps", "1e-30"),
+    ] {
+        let text = format!("[settings]\n{key} = {value}\n[keys]\n");
+        std::fs::write(&path, &text).unwrap();
+        let issues = Config::parse(&text).unwrap().validate();
+        assert!(issues.iter().any(|issue| issue.contains(key)), "{text}");
+        assert!(Config::read(&path).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn bundled_motion_follows_display_and_respects_overrides() {
+    let settings = Config::default().settings;
+    assert!(settings.animate);
+    assert_eq!(settings.ui.borders.active_color, "system");
+    assert_eq!(settings.ui.borders.inactive_color, "system");
+    assert_eq!(settings.animation_fps, 0.0);
+    assert_eq!(settings.animation_duration, 0.22);
+    assert!(!settings.adaptive_resize && !settings.composited_resize);
+    let opt_in =
+        Config::parse("[settings]\nadaptive_resize = true\ncomposited_resize = true\n[keys]")
+            .unwrap();
+    assert!(opt_in.settings.adaptive_resize && opt_in.settings.composited_resize);
+    assert_eq!(settings.animation_easing, AnimationEasing::Spring);
+    let config = Config::parse(
+        "[settings]\nanimate = false\nanimation_fps = 120.0\nanimation_duration = 0.0\n[keys]",
+    )
+    .unwrap();
+    assert!(config.validate().is_empty());
+    assert!(!config.settings.animate);
+    assert_eq!(config.settings.animation_fps, 120.0);
 }

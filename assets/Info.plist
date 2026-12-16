@@ -25,6 +25,6 @@
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 moontourist. Apache License 2.0.</string>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>Wave optionally captures window previews while Overview is open.</string>
+    <string>Wave captures window images for Overview previews and optional opening, closing, workspace send and resize animations.</string>
 </dict>
 </plist>

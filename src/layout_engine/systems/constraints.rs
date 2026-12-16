@@ -99,142 +99,148 @@ fn sanitize(v: f64) -> f64 { if v.is_finite() { v.max(0.0) } else { 0.0 } }
 /// - growable nodes preserve their final weighted proportions whenever their bounds allow it
 /// - zero-weight growable nodes share equally when no positive weights are present
 /// - if nothing can grow, remainder becomes blank space
-#[expect(
-    clippy::indexing_slicing,
-    reason = "every per-item vector is collected from `items` (length n) and every index is drawn from 0..n"
-)]
 pub(crate) fn solve_axis_lengths(items: &[AxisConstraints], usable: f64) -> Vec<f64> {
-    if items.is_empty() {
-        return Vec::new();
-    }
+    let mut lengths = vec![0.0; items.len()];
+    solve(&mut items.to_vec(), usable, &mut lengths);
+    lengths
+}
+
+/// A binary split fits entirely on the stack, including the solver's scratch space.
+pub(super) fn solve_split(mut items: [AxisConstraints; 2], usable: f64) -> [f64; 2] {
+    let mut lengths = [0.0; 2];
+    solve(&mut items, usable, &mut lengths);
+    lengths
+}
+
+// Both callers supply one zeroed length per item. Each pass removes clamped
+// segments from consideration by clearing their growth flag in the scratch copy.
+fn solve(items: &mut [AxisConstraints], usable: f64, lengths: &mut [f64]) {
     let usable = sanitize(usable);
-    let n = items.len();
-    let mut mins: Vec<f64> = items.iter().map(|i| sanitize(i.min)).collect();
-    let mut fixed: Vec<Option<f64>> =
-        items.iter().map(|i| i.fixed.map(sanitize).filter(|v| v.is_finite())).collect();
-    let maxs: Vec<Option<f64>> = items
-        .iter()
-        .map(|i| i.max.map(sanitize).filter(|v| *v > 0.0 && v.is_finite()))
-        .collect();
-    let weights: Vec<f64> = items.iter().map(|i| sanitize(i.weight)).collect();
-    let can_grow: Vec<bool> = items.iter().map(|i| i.can_grow).collect();
-
-    for (idx, f) in fixed.iter_mut().enumerate() {
-        if let Some(v) = f {
-            if *v < mins[idx] {
-                *v = mins[idx];
+    for item in items.iter_mut() {
+        item.min = sanitize(item.min);
+        item.max = item.max.map(sanitize).filter(|&v| v > 0.0);
+        item.weight = sanitize(item.weight);
+        if let Some(fixed) = &mut item.fixed {
+            *fixed = sanitize(*fixed).max(item.min);
+            if let Some(max) = item.max {
+                *fixed = fixed.min(max);
             }
-            if let Some(max) = maxs[idx] {
-                if *v > max {
-                    *v = max;
-                }
-            }
+            item.can_grow = false;
         }
     }
-
-    let fixed_sum: f64 = fixed.iter().flatten().copied().sum();
-    if fixed_sum > usable && fixed_sum > 0.0 {
+    let fixed_sum: f64 = items.iter().filter_map(|item| item.fixed).sum();
+    if fixed_sum > usable {
         let scale = usable / fixed_sum;
-        let mut lengths = vec![0.0; n];
-        for idx in 0..n {
-            if let Some(v) = fixed[idx] {
-                lengths[idx] = v * scale;
+        for (item, length) in items.iter().zip(lengths) {
+            if let Some(fixed) = item.fixed {
+                *length = fixed * scale;
             }
         }
-        return lengths;
+        return;
     }
 
-    let min_indices: Vec<usize> = (0..n).filter(|&idx| fixed[idx].is_none()).collect();
-    let min_sum: f64 = min_indices.iter().map(|&idx| mins[idx]).sum();
+    let min_sum: f64 = items.iter().filter(|i| i.fixed.is_none()).map(|i| i.min).sum();
     let remaining_for_mins = (usable - fixed_sum).max(0.0);
-    if min_sum > remaining_for_mins && min_sum > 0.0 {
+    if min_sum > remaining_for_mins {
         let scale = remaining_for_mins / min_sum;
-        for &idx in &min_indices {
-            mins[idx] *= scale;
-        }
-    }
-
-    let mut lengths = vec![0.0; n];
-    let mut remaining = usable;
-    for idx in 0..n {
-        if let Some(v) = fixed[idx] {
-            let assigned = v.min(remaining);
-            lengths[idx] = assigned;
-            remaining = (remaining - assigned).max(0.0);
-        }
-    }
-
-    // Non-growable segments stay at their minimum. Growable segments are solved from their
-    // *final* weighted sizes, clamped to their bounds. Seeding every segment with its minimum and
-    // distributing only the remainder would skew equal-weight splits whenever the minima differ.
-    let mut growable: Vec<usize> = Vec::new();
-    for idx in 0..n {
-        if fixed[idx].is_none() {
-            if can_grow[idx] {
-                growable.push(idx);
-            } else {
-                let assigned = mins[idx].min(remaining);
-                lengths[idx] = assigned;
-                remaining = (remaining - assigned).max(0.0);
+        for item in items.iter_mut() {
+            if item.fixed.is_none() {
+                item.min *= scale;
             }
         }
     }
 
-    while !growable.is_empty() && remaining > f64::EPSILON {
-        let total_weight: f64 = growable.iter().map(|&idx| weights[idx]).sum();
-        let use_equal_weights = total_weight <= f64::EPSILON;
-        let divisor = if use_equal_weights {
-            growable.len() as f64
-        } else {
-            total_weight
-        };
+    let mut remaining = usable;
+    for (item, length) in items.iter().zip(lengths.iter_mut()) {
+        if let Some(fixed) = item.fixed {
+            *length = fixed.min(remaining);
+            remaining = (remaining - *length).max(0.0);
+        }
+    }
+    for (item, length) in items.iter().zip(lengths.iter_mut()) {
+        if item.fixed.is_none() && !item.can_grow {
+            *length = item.min.min(remaining);
+            remaining = (remaining - *length).max(0.0);
+        }
+    }
 
-        let mut clamped = Vec::new();
-        for &idx in &growable {
-            let weight = if use_equal_weights { 1.0 } else { weights[idx] };
+    // Recompute weighted sizes only after every violation in this pass has
+    // been clamped. Seeding each segment with its minimum would skew equal splits.
+    while remaining > f64::EPSILON {
+        let mut total_weight = 0.0;
+        let mut count = 0.0;
+        for item in items.iter() {
+            if item.can_grow {
+                total_weight += item.weight;
+                count += 1.0;
+            }
+        }
+        if count == 0.0 {
+            break;
+        }
+        let equal = total_weight <= f64::EPSILON;
+        let divisor = if equal { count } else { total_weight };
+        let mut clamped = false;
+        let mut reserved = 0.0;
+        for (item, length) in items.iter_mut().zip(lengths.iter_mut()) {
+            if !item.can_grow {
+                continue;
+            }
+            let weight = if equal { 1.0 } else { item.weight };
             let proposed = remaining * weight / divisor;
-            let max = maxs[idx].map(|value| value.max(mins[idx]));
-            if proposed + f64::EPSILON < mins[idx] {
-                lengths[idx] = mins[idx].min(remaining);
-                clamped.push(idx);
-            } else if let Some(max) = max
+            if proposed + f64::EPSILON < item.min {
+                *length = item.min.min(remaining);
+            } else if let Some(max) = item.max.map(|max| max.max(item.min))
                 && proposed > max + f64::EPSILON
             {
-                lengths[idx] = max.min(remaining);
-                clamped.push(idx);
+                *length = max.min(remaining);
+            } else {
+                continue;
             }
+            item.can_grow = false;
+            clamped = true;
+            reserved += *length;
         }
-
-        if clamped.is_empty() {
-            for &idx in &growable {
-                let weight = if use_equal_weights { 1.0 } else { weights[idx] };
-                lengths[idx] = remaining * weight / divisor;
+        if !clamped {
+            for (item, length) in items.iter().zip(lengths.iter_mut()) {
+                if item.can_grow {
+                    let weight = if equal { 1.0 } else { item.weight };
+                    *length = remaining * weight / divisor;
+                }
             }
             remaining = 0.0;
             break;
         }
-
-        let clamped_sum: f64 = clamped.iter().map(|&idx| lengths[idx]).sum();
-        remaining = (remaining - clamped_sum).max(0.0);
-        growable.retain(|idx| !clamped.contains(idx));
+        remaining = (remaining - reserved).max(0.0);
     }
 
     if remaining <= f64::EPSILON {
-        let used: f64 = lengths.iter().sum();
-        let drift = usable - used;
-        if drift.abs() > f64::EPSILON {
-            if let Some(idx) = (0..n).rfind(|&idx| lengths[idx] > 0.0) {
-                lengths[idx] = (lengths[idx] + drift).max(0.0);
-            }
+        let drift = usable - lengths.iter().sum::<f64>();
+        if drift.abs() > f64::EPSILON
+            && let Some(last) = lengths.iter_mut().rfind(|length| **length > 0.0)
+        {
+            *last = (*last + drift).max(0.0);
         }
     }
-
-    lengths
 }
 
 #[cfg(test)]
 mod tests {
     use super::{AxisConstraints, solve_axis_lengths};
+
+    #[test]
+    fn a_binding_minimum_can_exhaust_the_entire_split() {
+        let child = AxisConstraints {
+            can_grow: true,
+            weight: 0.5,
+            ..Default::default()
+        };
+        let large = AxisConstraints { min: 100.0, ..child };
+        assert_eq!(super::solve_split([large, child], 80.0), [80.0, 0.0]);
+        assert_eq!(solve_axis_lengths(&[child, large, child], 80.0), [
+            0.0, 80.0, 0.0
+        ]);
+    }
 
     #[test]
     fn scales_non_fixed_minima_after_reserving_fixed_segments() {

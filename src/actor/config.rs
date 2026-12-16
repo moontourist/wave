@@ -436,11 +436,11 @@ mod tests {
         let (reactor_tx, _updates) = actor::channel();
         let mut actor =
             ConfigActor::load(Config::default(), reactor_tx, actor::channel().0, path.clone());
-        actor.handle_config_command(ConfigCommand::SetAnimate(true)).unwrap();
+        actor.handle_config_command(ConfigCommand::SetAnimate(false)).unwrap();
         actor.handle_config_command(ConfigCommand::SaveConfig).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            text.replace("animate = false", "animate = true")
+            text.replace("animate = true", "animate = false")
         );
         let external = format!("# external edit\n{text}");
         std::fs::write(&path, &external).unwrap();
@@ -454,7 +454,7 @@ mod tests {
         actor.handle_config_command(ConfigCommand::SaveConfig).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            external.replace("animation_duration = 0.3", "animation_duration = 0.2")
+            external.replace("animation_duration = 0.22", "animation_duration = 0.2")
         );
         assert_eq!(Config::read(&path).unwrap().settings.animation_duration, 0.2);
     }

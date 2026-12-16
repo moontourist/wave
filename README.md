@@ -8,7 +8,7 @@ wave is built on [rift](https://github.com/acsandmann/rift) by acsandmann, which
 
 ## What it does
 - **Many layouts.** Tiling (like i3), binary space partitioning (like bspwm), master-stack (like dwm), scrolling columns (like niri), stacks and floating windows.
-- **Smooth motion.** Windows move on a spring like macOS's (`animation_easing = "spring"`, or another curve you pick), at your slowest display's refresh rate (`animation_fps = 0.0`). With `window_open_close_animation`, new windows fly into their tile and closed ones shrink away with their neighbors.
+- **Smooth motion.** Tiles move and resize together on a spring (`animation_easing = "spring"`) paced by each display's refresh callbacks (`animation_fps = 0.0`). Swapping tiles of different sizes uses the same spring as other moves. Workspace switches are instant. With `window_open_close_animation`, new windows grow into their tiles and closing windows shrink away. When you send the focused window to a hidden workspace, its cached image fades up or down if available.
 - **No SIP changes.** Works with System Integrity Protection on, and with "Displays have separate Spaces" turned on.
 - **Workspaces you can see.** A niri-style overview for dragging windows between workspaces, and trackpad swipes between them like native macOS.
 - **Menu bar menu.** Switch workspaces and layouts, and save or restore layouts.
@@ -18,17 +18,39 @@ wave is built on [rift](https://github.com/acsandmann/rift) by acsandmann, which
 - **Hard to crash.** Unexpected input becomes an error or a logged fallback, never a panic, and every `unsafe` block does one thing and says why it's sound.
 
 ## Install
-wave builds from source for now (macOS only).
-
-1. `cargo build --release && scripts/bundle.sh` builds `target/release/wave.app`. Move it to `/Applications`.
-2. Copy `wave.default.toml` to `~/.config/wave/config.toml` and edit it to taste.
+1. On Apple silicon, download the macOS zip from [Releases](https://github.com/moontourist/wave/releases/latest), unzip it, and move `wave.app` to `/Applications`. The download is ad hoc signed. See the release notes for the macOS quarantine notice. To build from source, run `cargo build --release && scripts/bundle.sh` and move `target/release/wave.app` to `/Applications`.
+2. For a new installation, copy `wave.default.toml` to `~/.config/wave/config.toml` and edit it to taste.
 3. `/Applications/wave.app/Contents/MacOS/wave service install`, then the same with `service start`.
-4. Give it Accessibility permission when macOS asks. The overview and the open and close animations also need Screen Recording.
+4. Give it Accessibility permission when macOS asks. The overview, open and close effects, and optional captured resizes also need Screen Recording.
 
 To use `wave-cli` from anywhere, link it onto your PATH: `ln -s /Applications/wave.app/Contents/MacOS/wave-cli /usr/local/bin/wave-cli`. `wave service restart` picks up a new build.
 
 ## Configure
 Every setting is in [`wave.default.toml`](wave.default.toml), with a comment explaining it. `wave-cli settings` opens the native Settings window.
+
+### Coming from Hyprland
+
+For a dwindle-style layout, set `mode = "bsp"` under `[settings.layout]` in your config. Keep `window_insertion_point = "next_to_selection"`. New windows split the selected tile along its longer side. The bundled layout remains `traditional`.
+
+For the new motion defaults, edit the existing keys under `[settings]` in an older config.
+
+```toml
+animate = true
+animation_easing = "spring"
+animation_duration = 0.22
+animation_fps = 0.0
+```
+
+Under `[settings.ui.borders]`, set `active_color` and `inactive_color` to `"system"` to follow macOS appearance. Leave `window_open_close_animation` off under `[settings]` for the lowest memory use. Regular tiling springs work without window captures.
+
+### Animation diagnostics
+
+Run `wave-cli query metrics` to inspect `interactive_frames` by application. Each entry reports how many window updates Wave published, coalesced while queued, and consumed in the app actor. The position and size statistics include call and failure counts plus median and p95 latency in microseconds over the last 128 interactive calls of each kind. The `resize_batches` statistics total all interactive position and size calls in each app batch containing a resize. These measure Accessibility work. Actual display timing also depends on the app and WindowServer.
+
+Two optional settings under `[settings]` work with automatic refresh. Both default to `false`.
+
+- `adaptive_resize = true` skips alternate intermediate samples for a resizing app after three consecutive resize batches exceed the display interval. A batch that fits restores full cadence. The first and last frames are always sent.
+- `composited_resize = true` experiments with Core Animation snapshots when two adjacent tiles resize along a shared split. Window contents freeze briefly. Wave uses live motion if Screen Recording is unavailable, the pictures miss the first frame, or the layout is ineligible. Retargeting or grabbing either window ends the overlay. Ordinary movement, swaps and workspace switches keep their existing paths.
 
 ## How it's built
 Rust, using macOS's private SkyLight APIs for speed and Core Animation for the overlays.
@@ -46,6 +68,7 @@ Rust, using macOS's private SkyLight APIs for speed and Core Animation for the o
 
 ## Develop
 - `cargo test --workspace` runs the tests.
+- With Wave running on macOS and `cargo build --release` complete, run `python3 scripts/benchmark-motion.py 2` to compare 20 swaps and 20 reversals. Replace `2` with an empty, inactive workspace index from `wave-cli query workspaces`. The script switches there, creates two temporary AppKit windows and returns to your workspace. Use a two-tile layout and the default 220 ms duration. Start time includes CLI launch. Settle time runs from the last command to the last observed bounds change. WindowServer samples can include partial updates and cannot measure visible FPS.
 - `scripts/audit.sh` checks a change against the code rules: no panics outside tests, documented single-operation `unsafe`, no unchecked casts. It prints nothing when the change is clean.
 - `scripts/release.sh` builds the zip for a GitHub release: no local paths, no debug info, signed ad hoc.
 - `scripts/bundle.sh` packs the release build into `wave.app` with its icon and signs it. With a local certificate, macOS keeps wave's Accessibility and Screen Recording permissions across rebuilds; without one, it asks again after each build. Make the certificate once: in Keychain Access, Certificate Assistant → Create a Certificate, name it `wave`, identity type Self Signed Root, certificate type Code Signing. The first signing asks for your login password: choose Always Allow.
@@ -57,7 +80,7 @@ Done:
 - [x] No panics outside tests, and every `unsafe` block documented and doing one thing
 - [x] wave's own name, identity and config folder
 - [x] Small memory use: about 17 MB idle and 20 MB after using the overview
-- [x] Window borders, built in: an outline on every window that moves on the same animation frame as its window, fading between focused and unfocused colors as focus moves. Borders follow windows you drag or that move themselves, and sit under their window, so an overlapping window covers them
+- [x] Window borders, built in: an outline on every window that follows the bounds macOS reports, fading between focused and unfocused colors as focus moves. Borders follow windows you drag or that move themselves, and sit under their window, so an overlapping window covers them
 - [x] New windows pop into their tile like Hyprland's, with their border, while the neighbors slide aside
 
 Next:

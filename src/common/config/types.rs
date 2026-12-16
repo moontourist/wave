@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
@@ -503,7 +504,7 @@ pub struct Settings {
     #[setting(ignore)]
     pub animation_duration: f64,
     #[serde(default = "default_animation_fps")]
-    /// Frames per second during a window animation. 0 = the slowest connected display's refresh rate.
+    /// Frame rate for tile motion. Zero follows each display's native refresh callbacks.
     // #[setting(
     //     label = "Frame rate",
     //     group = "general",
@@ -529,6 +530,14 @@ pub struct Settings {
     /// `animate` and Screen Recording permission; without it windows move directly.
     #[setting(ignore)]
     pub window_open_close_animation: bool,
+    /// Reduce intermediate resize traffic for slow applications in auto mode.
+    #[serde(default)]
+    #[setting(ignore)]
+    pub adaptive_resize: bool,
+    /// Use captured overlays for multi-window tile resizes when available.
+    #[serde(default)]
+    #[setting(ignore)]
+    pub composited_resize: bool,
     #[serde(default = "yes")]
     /// Start Wave with automatic tiling turned off.
     #[setting(
@@ -1674,16 +1683,21 @@ impl Settings {
     pub fn validate(&self) -> Vec<String> {
         let mut issues = Vec::new();
 
-        if self.animation_duration < 0.0 {
+        let now = Instant::now();
+        let deadline =
+            |seconds| Duration::try_from_secs_f64(seconds).ok().and_then(|d| now.checked_add(d));
+        if deadline(self.animation_duration).is_none() {
             issues.push(format!(
-                "animation_duration must be non-negative, got {}",
+                "animation_duration must be a representable non-negative duration, got {}",
                 self.animation_duration
             ));
         }
 
-        if self.animation_fps < 0.0 {
+        if self.animation_fps != 0.0
+            && deadline(self.animation_fps.recip()).is_none_or(|at| at <= now)
+        {
             issues.push(format!(
-                "animation_fps must be 0 (auto) or positive, got {}",
+                "animation_fps must be 0 (auto) or yield a positive, representable frame interval, got {}",
                 self.animation_fps
             ));
         }
@@ -1940,9 +1954,9 @@ fn default_master_stack_new_window_placement() -> MasterStackNewWindowPlacement 
     MasterStackNewWindowPlacement::Master
 }
 
-fn default_animation_duration() -> f64 { 0.3 }
+fn default_animation_duration() -> f64 { 0.22 }
 
-fn default_animation_fps() -> f64 { 100.0 }
+fn default_animation_fps() -> f64 { 0.0 }
 
 fn default_layout_folder() -> PathBuf { PathBuf::from("~/.config/wave/layouts") }
 

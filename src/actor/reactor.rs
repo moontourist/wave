@@ -1355,15 +1355,27 @@ impl Reactor {
             self.recording_manager.record.on_event(&event);
             return;
         }
+        // Drag samples and requested-frame acknowledgements already feed
+        // the border worker directly. They don't change scene membership.
+        let geometry_only = matches!(
+            event,
+            Event::DragMotion(..) | Event::WindowFrameChanged(_, _, _, Requested(true), None)
+        );
+        let focus_before = self.main_window();
         if matches!(event, Event::DragMotion(..)) {
             self.handle_event_inner(event);
         } else {
             self.handle_event_traced(event);
         }
-        if self.config.settings.window_open_close_animation {
+        if self.departures_enabled() {
             self.watch_focused_window();
+        } else {
+            // Closing the channel releases the worker's last full-window image.
+            self.closer = None;
         }
-        self.update_border();
+        if !geometry_only || self.main_window() != focus_before {
+            self.update_border();
+        }
     }
 
     #[instrument(name = "reactor::handle_event", skip(self), fields(event=?event))]
@@ -1417,6 +1429,12 @@ impl Reactor {
         let post_arrange_mouse_warp =
             self.config.settings.mouse_follows_focus.then(|| self.main_window()).flatten();
         let is_move_node = matches!(command, layout::LayoutCommand::MoveNode(_));
+        let sending = matches!(command, layout::LayoutCommand::MoveWindowToWorkspace {
+            follow: false,
+            ..
+        })
+        .then(|| self.watched_workspace())
+        .flatten();
         let (visible_spaces, visible_space_frames) = self.visible_spaces_for_layout(false);
         let outcome = command_workflow::handle_command_layout(
             &mut self.state,
@@ -1430,6 +1448,9 @@ impl Reactor {
                 post_arrange_mouse_warp,
             },
         )?;
+        if let Some((wid, space, before)) = sending {
+            self.animate_workspace_send(wid, space, before);
+        }
         if is_move_node {
             self.follow_focused_window_to_its_display(command_space);
         }
@@ -2161,12 +2182,14 @@ impl Reactor {
             Event::ModifierMouseDown { button, point, action } => {
                 let session_id = self.drag_manager.actor.await_modifier(button, point, action);
                 let source = self.window_id_under_cursor().and_then(|window| {
+                    if !self.state.windows.is_admitted(window) {
+                        return None;
+                    }
+                    // Cancellation replaces the model's destination with the last
+                    // presented frame. Anchor the drag only after that handoff.
+                    self.cancel_window_presentations(vec![window]);
                     let state = self.state.windows.window(window)?;
-                    self.state.windows.is_admitted(window).then_some((
-                        window,
-                        state.frame_monotonic,
-                        state.info.sys_id,
-                    ))
+                    Some((window, state.frame_monotonic, state.info.sys_id))
                 });
                 let Some((window, frame, server_id)) = source else {
                     let _ = self.drag_manager.actor.resolve_start(
@@ -2176,7 +2199,6 @@ impl Reactor {
                     );
                     return Ok(EventOutcome::no_change());
                 };
-                self.cancel_window_presentations(vec![window]);
                 self.layout_manager
                     .layout_engine
                     .forget_native_layout_for_window(&self.state.windows, window);
@@ -6386,7 +6408,18 @@ impl Reactor {
     /// Keeps the close-animation picture on the focused tiled window, at its current frame.
     fn watch_focused_window(&mut self) {
         let Some(wid) = self.main_window() else { return };
-        if self.layout_manager.layout_engine.is_window_floating(wid) {
+        let engine = &self.layout_manager.layout_engine;
+        let workspaces = engine.workspaces();
+        let Some(id) = self.state.windows.workspace_for_window(wid) else {
+            return;
+        };
+        let Some(space) = workspaces.workspace_space(id) else {
+            return;
+        };
+        if workspaces.active_workspace(space) != Some(id)
+            || engine.is_window_floating(wid)
+            || self.pop_ins.draws_border(wid)
+        {
             return;
         }
         let Some(frame) = self.state.windows.window(wid).map(|w| w.frame_monotonic) else {
@@ -6452,19 +6485,62 @@ impl Reactor {
         self.border_scene = scene;
     }
 
-    /// Shrinks a closing tiled window's picture away; call before the window is forgotten.
-    fn animate_close(&mut self, wid: WindowId) {
+    fn departures_enabled(&self) -> bool {
         let settings = &self.config.settings;
-        if !settings.window_open_close_animation
-            || self.layout_manager.layout_engine.is_window_floating(wid)
-        {
+        settings.animate
+            && settings.window_open_close_animation
+            && settings.animation_duration > 0.0
+            && !crate::sys::power::is_low_power_mode_enabled()
+    }
+
+    fn watched_workspace(&self) -> Option<(WindowId, SpaceId, usize)> {
+        let wid = self.closer.as_ref()?.watched_window()?;
+        let workspaces = self.layout_manager.layout_engine.workspaces();
+        let id = self.state.windows.workspace_for_window(wid)?;
+        let space = workspaces.workspace_space(id)?;
+        if workspaces.active_workspace(space) != Some(id) {
+            return None;
+        }
+        Some((wid, space, workspaces.workspace_index(space, id)?))
+    }
+
+    fn animate_workspace_send(&mut self, wid: WindowId, space: SpaceId, before: usize) {
+        let workspaces = self.layout_manager.layout_engine.workspaces();
+        let Some(id) = self.state.windows.workspace_for_window(wid) else {
+            return;
+        };
+        let Some(destination) = workspaces.workspace_space(id) else {
+            return;
+        };
+        if workspaces.active_workspace(destination) == Some(id) {
+            return;
+        }
+        let Some(after) = workspaces.workspace_index(space, id) else {
+            return;
+        };
+        let departure = match after.cmp(&before) {
+            std::cmp::Ordering::Less => pop_in::Departure::Earlier,
+            std::cmp::Ordering::Greater => pop_in::Departure::Later,
+            std::cmp::Ordering::Equal => return,
+        };
+        self.animate_departure(wid, departure);
+    }
+
+    fn animate_close(&mut self, wid: WindowId) {
+        self.animate_departure(wid, pop_in::Departure::Close);
+    }
+
+    fn animate_departure(&mut self, wid: WindowId, departure: pop_in::Departure) {
+        let settings = &self.config.settings;
+        if !self.departures_enabled() || self.layout_manager.layout_engine.is_window_floating(wid) {
             return;
         }
         let (Some(closer), Some(window)) = (&mut self.closer, self.state.windows.window(wid))
         else {
             return;
         };
-        closer.closed(
+        closer.depart(
+            departure,
             wid,
             window.frame_monotonic,
             Duration::from_secs_f64(settings.animation_duration),

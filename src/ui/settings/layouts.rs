@@ -223,7 +223,13 @@ impl Inspector {
                     .section(GroupBox::with_insets(
                         &ui,
                         editor,
-                        cgs::layout::uniform_insets(12.0),
+                        // Leave room for percentage fields at the 700-point window width.
+                        Insets {
+                            top: 12.0,
+                            bottom: 12.0,
+                            left: 4.0,
+                            right: 4.0,
+                        },
                     ))
                     .section(
                         Section::new(&ui, "Shared settings")

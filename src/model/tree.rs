@@ -64,7 +64,7 @@ impl IndexMut<NodeId> for NodeMap {
 /// Represents ownership of a particular node in a tree.
 ///
 /// Nodes must be removed manually, because removal requires a reference to the
-/// [`map`].  If a value of this type is dropped without
+/// [`NodeMap`]. If a value of this type is dropped without
 /// [`OwnedNode::remove`] being called, it will panic in debug builds.
 ///
 /// Every `OwnedNode` has a name which will be used in the panic message.

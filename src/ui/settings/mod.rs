@@ -679,6 +679,7 @@ fn sidebar_pane(ui: Ui, router: &Rc<Router>, sidebar: Rc<SettingsSidebar>) -> Vi
                 open(entry);
             }
         });
+    search.accessibility_label("Search settings");
     settings_sidebar_pane(&ui, search, content)
 }
 

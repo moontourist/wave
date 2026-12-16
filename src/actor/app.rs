@@ -4,6 +4,7 @@
 //! These APIs support reading and writing window states like position and size.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::num::NonZeroU32;
 use std::sync::{Arc, LazyLock};
@@ -351,8 +352,88 @@ pub(crate) enum FrameSource {
     Viewport,
 }
 
+// Keep storage bounded per app. Sort copies only when a metrics query arrives.
+#[derive(Default, Clone)]
+struct SetterTimings {
+    calls: u64,
+    failures: u64,
+    recent: VecDeque<u32>,
+}
+
+impl SetterTimings {
+    fn record(&mut self, elapsed: Duration, failed: bool) {
+        self.calls += 1;
+        self.failures += u64::from(failed);
+        if self.recent.len() == 128 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(u32::try_from(elapsed.as_micros()).unwrap_or(u32::MAX));
+    }
+
+    fn summary(mut self) -> serde_json::Value {
+        let times = self.recent.make_contiguous();
+        times.sort_unstable();
+        let percentile = |p: usize| times.get((times.len() * p).div_ceil(100).saturating_sub(1));
+        serde_json::json!({
+            "calls": self.calls, "failures": self.failures,
+            "p50_us": percentile(50), "p95_us": percentile(95),
+        })
+    }
+}
+
+#[derive(Default, Clone)]
+struct FrameMetrics {
+    replaced: u64,
+    consumed: u64,
+    position: SetterTimings,
+    size: SetterTimings,
+    resize_batches: SetterTimings,
+}
+
+enum Setter {
+    Position,
+    Size,
+}
+
+/// Reused by the app actor. No queue lock while issuing AX calls or between
+/// windows in a batch. Multiple individually fast setters can miss a refresh.
+#[derive(Default)]
+struct BatchMeasurements {
+    consumed: u64,
+    calls: RefCell<Vec<(Setter, Duration, bool)>>,
+}
+
+impl BatchMeasurements {
+    fn publish(&mut self, queue: &InteractiveFrameQueue) {
+        if self.consumed == 0 {
+            return;
+        }
+        let mut pending = queue.0.lock();
+        let metrics = &mut pending.metrics;
+        metrics.consumed += std::mem::take(&mut self.consumed);
+        let mut total = Duration::ZERO;
+        let mut resized = false;
+        let mut failed = false;
+        for (kind, elapsed, error) in self.calls.get_mut().drain(..) {
+            total += elapsed;
+            failed |= error;
+            match kind {
+                Setter::Position => metrics.position.record(elapsed, error),
+                Setter::Size => {
+                    resized = true;
+                    metrics.size.record(elapsed, error);
+                }
+            }
+        }
+        if resized {
+            metrics.resize_batches.record(total, failed);
+        }
+    }
+}
+
 #[derive(Default)]
 struct InteractiveFrames {
+    metrics: FrameMetrics,
     wake_pending: bool,
     sequence: u64,
     latest: HashMap<WindowId, (CGRect, bool, TransactionId, FrameSource, u64, FrameAuthority)>,
@@ -497,6 +578,38 @@ impl AppThreadHandle {
         )
     }
 
+    pub(crate) fn frame_metrics(&self) -> Option<serde_json::Value> {
+        let (published, stats) = {
+            let pending = self.interactive_frames.0.lock();
+            if pending.sequence == 0 {
+                return None;
+            }
+            (pending.sequence, pending.metrics.clone())
+        };
+        Some(serde_json::json!({
+            "published": published, "coalesced": stats.replaced, "consumed": stats.consumed,
+            "position": stats.position.summary(), "size": stats.size.summary(),
+            "resize_batches": stats.resize_batches.summary(),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_test_resize(&self, duration: Duration) {
+        let mut batch = BatchMeasurements {
+            consumed: 1,
+            ..Default::default()
+        };
+        batch.calls.get_mut().push((Setter::Size, duration, false));
+        batch.publish(&self.interactive_frames);
+    }
+
+    pub(crate) fn slow_resizes(&self, budget: Duration) -> bool {
+        let pending = self.interactive_frames.0.lock();
+        let recent = &pending.metrics.resize_batches.recent;
+        recent.len() >= 3
+            && recent.iter().rev().take(3).all(|&us| u128::from(us) > budget.as_micros())
+    }
+
     pub(crate) fn can_write_frames(&self) -> bool { self.frame_authority.is_current() }
 
     pub(crate) fn same_actor(&self, other: &Self) -> bool {
@@ -581,7 +694,7 @@ impl AppThreadHandle {
                     .is_some_and(|(_, size, _, old, _, _)| *size && *old == source);
             pending.sequence = pending.sequence.wrapping_add(1);
             let sequence = pending.sequence;
-            pending.latest.insert(
+            let replaced = pending.latest.insert(
                 wid,
                 (
                     frame,
@@ -592,6 +705,7 @@ impl AppThreadHandle {
                     self.frame_authority.clone(),
                 ),
             );
+            pending.metrics.replaced += u64::from(replaced.is_some());
             changed = true;
         }
         if !changed {
@@ -785,6 +899,8 @@ impl PendingActivation {
 }
 
 struct State {
+    measurements: BatchMeasurements,
+    interactive_frames: InteractiveFrameQueue,
     pid: pid_t,
     bundle_id: Option<String>,
     running_app: Retained<NSRunningApplication>,
@@ -835,6 +951,38 @@ impl FrameTarget for AXUIElement {
     }
 
     fn set_size(&self, size: CGSize) -> Result<(), AxError> { AXUIElement::set_size(self, size) }
+}
+
+/// Time the actual call outside the queue lock. Only interactive setters count.
+struct MeasuredTarget<'a, T> {
+    elem: &'a T,
+    measurements: &'a BatchMeasurements,
+}
+
+impl<T: FrameTarget> FrameTarget for MeasuredTarget<'_, T> {
+    fn frame(&self) -> Result<CGRect, AxError> { self.elem.frame() }
+
+    fn set_position(&self, origin: CGPoint) -> Result<(), AxError> {
+        let start = Instant::now();
+        let result = self.elem.set_position(origin);
+        let elapsed = start.elapsed();
+        self.measurements
+            .calls
+            .borrow_mut()
+            .push((Setter::Position, elapsed, result.is_err()));
+        result
+    }
+
+    fn set_size(&self, size: CGSize) -> Result<(), AxError> {
+        let start = Instant::now();
+        let result = self.elem.set_size(size);
+        let elapsed = start.elapsed();
+        self.measurements
+            .calls
+            .borrow_mut()
+            .push((Setter::Size, elapsed, result.is_err()));
+        result
+    }
 }
 
 /// Fence each setter, including hint-correction and animation-end repairs.
@@ -1017,8 +1165,17 @@ fn reconcile_frame(
     Ok(frame)
 }
 
-/// Writes a high-frequency frame, which is never read back. Every frame is
-/// written because `hint` may hold intended rather than observed geometry.
+/// The final publication is mandatory, but a matching size only needs
+/// verification during terminal reconciliation.
+fn interactive_resize(hint: CGRect, frame: CGRect, requested: bool, source: FrameSource) -> bool {
+    match source {
+        FrameSource::Ordinary => !hint.size.same_as(frame.size),
+        FrameSource::Drag => requested,
+        FrameSource::Viewport => requested || !hint.size.same_as(frame.size),
+    }
+}
+
+/// Apply the changed components without reading the window on each refresh.
 fn write_interactive_frame(
     elem: &impl FrameTarget,
     hint: &mut CGRect,
@@ -1030,11 +1187,17 @@ fn write_interactive_frame(
         frame = bounds.apply(CGRect::new(frame.origin, hint.size));
         set_size = false;
     }
-    if set_size || (source != FrameSource::Drag && !hint.size.same_as(frame.size)) {
-        let both = FrameWrites { position: true, size: true };
-        let _ = write_frame(elem, *hint, frame, both);
+    if interactive_resize(*hint, frame, set_size, source) {
+        // An anchored tile can resize on every refresh. Avoid a second synchronous
+        // AX call for its unchanged origin. EndWindowAnimation checks both axes
+        // against the actual window, including apps that move during a resize.
+        let writes = FrameWrites {
+            position: source != FrameSource::Ordinary || hint.origin != frame.origin,
+            size: true,
+        };
+        let _ = write_frame(elem, *hint, frame, writes);
         *hint = frame;
-    } else {
+    } else if source != FrameSource::Ordinary || hint.origin != frame.origin {
         let _ = elem.set_position(frame.origin);
         hint.origin = frame.origin;
     }
@@ -1229,6 +1392,7 @@ impl State {
         mut notifications_rx: actor::Receiver<(AXUIElement, AxNotificationKind, Option<WindowId>)>,
     ) {
         let mut batch = Vec::new();
+        let mut pending_frames = HashMap::default();
         loop {
             select! {
                 biased;
@@ -1245,13 +1409,17 @@ impl State {
                     continue;
                 }
             };
-            if Self::handle_request_batch(this, &mut batch) {
+            if Self::handle_request_batch(this, &mut batch, &mut pending_frames) {
                 break;
             }
         }
     }
 
-    fn handle_request_batch(this: &RefCell<Self>, batch: &mut Vec<(Span, Request)>) -> bool {
+    fn handle_request_batch(
+        this: &RefCell<Self>,
+        batch: &mut Vec<(Span, Request)>,
+        pending_frames: &mut HashMap<WindowId, PendingFrame>,
+    ) -> bool {
         // All requests in this actor target the same application. Coalesce EUI
         // suppression across the entire drained burst instead of toggling the
         // app-level attribute once per window/request, and only once a write is
@@ -1259,7 +1427,6 @@ impl State {
         // refcount.
         let mut eui = BatchEui::new(batch.iter().any(|(_, req)| req.disables_enhanced_ui()));
 
-        let mut pending_frames = HashMap::default();
         let mut should_terminate = false;
         for (span, request) in batch.drain(..) {
             let mut state = this.borrow_mut();
@@ -1268,7 +1435,7 @@ impl State {
                 debug!(?state.bundle_id, ?state.pid, ?request, "Got request");
             }
             let request_kind: &'static str = (&request).into();
-            match state.handle_request(request, &mut pending_frames, &mut eui) {
+            match state.handle_request(request, pending_frames, &mut eui) {
                 Ok(true) => {
                     should_terminate = true;
                     break;
@@ -1288,15 +1455,16 @@ impl State {
 
         if !should_terminate && !pending_frames.is_empty() {
             let mut state = this.borrow_mut();
-            for (wid, frame) in pending_frames {
+            for (wid, frame) in pending_frames.drain() {
                 if let Err(err) = state.apply_interactive_frame(wid, frame) {
                     warn!(?wid, ?err, "Failed to apply animation frame");
                 }
             }
         }
 
+        let state = &mut *this.borrow_mut();
+        state.measurements.publish(&state.interactive_frames);
         if eui == BatchEui::Held {
-            let mut state = this.borrow_mut();
             let app = state.app.clone();
             state.enhanced_ui.release(&app);
         }
@@ -1329,28 +1497,27 @@ impl State {
             ..
         } = pending;
         let _guard = span.enter();
-        // Acquire lazily: animation startup and position-only samples need no EUI.
-        let needs_resize = {
-            let window = self.window_mut(wid)?;
-            authority.1.is_none()
-                && (set_size
-                    || (source != FrameSource::Drag
-                        && !window.last_known_frame.size.same_as(frame.size)))
-                && !window.animation_eui_held
-        };
+        let window = self.window_mut(wid)?;
+        let needs_resize = authority.1.is_none()
+            && !window.animation_eui_held
+            && interactive_resize(window.last_known_frame, frame, set_size, source);
         if needs_resize {
             let app = self.app.clone();
             self.enhanced_ui.acquire(&app);
             self.window_mut(wid)?.animation_eui_held = true;
         }
-        let window = self.window_mut(wid)?;
+        let window = self.windows.get_mut(&wid).ok_or(AxError::NotFound)?;
+        self.measurements.consumed += 1;
         window.last_seen_txid = txid;
         window.frame_source = source;
         // Release reapplies this frame, including position-only viewport writes.
         window.last_animation_frame = Some((frame, authority.clone()));
         write_interactive_frame(
             &AuthorizedFrameTarget {
-                target: &window.elem,
+                target: &MeasuredTarget {
+                    elem: &window.elem,
+                    measurements: &self.measurements,
+                },
                 authority: &authority,
             },
             &mut window.last_known_frame,
@@ -1358,6 +1525,9 @@ impl State {
             set_size,
             source,
         );
+        // App acknowledgements cover coalesced or missing native notifications.
+        // The border worker reads actual geometry, even if the app clamped the size.
+        crate::ui::border::window_moved(wid.into());
         Ok(())
     }
 
@@ -1588,6 +1758,7 @@ impl State {
                         None => continue,
                     };
 
+                    crate::ui::border::window_moved(wid.into());
                     self.send_event(Event::WindowFrameChanged(
                         wid,
                         frame,
@@ -1726,6 +1897,7 @@ impl State {
                     };
                 }
                 self.window_mut(wid)?.last_known_frame = frame;
+                crate::ui::border::window_moved(wid.into());
                 self.send_event(Event::WindowFrameChanged(
                     wid,
                     frame,
@@ -2852,6 +3024,8 @@ pub(crate) async fn run_app(
     }
 
     let state = State {
+        measurements: BatchMeasurements::default(),
+        interactive_frames: handle.interactive_frames.clone(),
         pid,
         running_app,
         bundle_id: info.bundle_id.clone(),
@@ -3025,6 +3199,107 @@ mod frame_tests {
 
     fn reconcile(window: &FakeWindow, target: CGRect) -> Result<CGRect, AxError> {
         reconcile_frame(window, window.frame.get(), target, FrameMode::Full, || {})
+    }
+
+    #[test]
+    fn final_move_skips_unchanged_size_and_still_repairs_a_stale_hint() {
+        let mut hint = rect(0., 20., 600., 400.);
+        let target = rect(800., 20., 600., 400.);
+        let window = FakeWindow {
+            frame: Cell::new(hint),
+            ..Default::default()
+        };
+        let queue = InteractiveFrameQueue::default();
+        let mut measurements = BatchMeasurements {
+            consumed: 2,
+            ..Default::default()
+        };
+        let measured = MeasuredTarget {
+            elem: &window,
+            measurements: &measurements,
+        };
+        assert!(!interactive_resize(hint, target, true, FrameSource::Ordinary));
+        for _ in 0..2 {
+            write_interactive_frame(&measured, &mut hint, target, true, FrameSource::Ordinary);
+        }
+        assert_eq!(&*window.calls.borrow(), &["position"]);
+        measurements.publish(&queue);
+        assert_eq!(queue.0.lock().metrics.resize_batches.calls, 0);
+        assert_eq!(queue.0.lock().metrics.position.calls, 1);
+        assert_eq!(queue.0.lock().metrics.size.calls, 0);
+        window.frame.set(rect(800., 20., 580., 400.));
+        assert_eq!(reconcile(&window, target).unwrap(), target);
+        assert_eq!(&*window.calls.borrow(), &["position", "size", "frame"]);
+    }
+
+    #[test]
+    fn adaptive_pacing_includes_all_windows_and_positions_in_a_resize_batch() {
+        let (handle, _rx) = AppThreadHandle::channel();
+        let budget = Duration::from_micros(4167);
+        let mut batch = BatchMeasurements::default();
+        for _ in 0..3 {
+            assert!(!handle.slow_resizes(budget));
+            batch.consumed = 2;
+            batch.calls.get_mut().extend([
+                (Setter::Size, Duration::from_millis(2), false),
+                (Setter::Position, Duration::from_micros(500), false),
+                (Setter::Size, Duration::from_millis(2), false),
+            ]);
+            batch.publish(&handle.interactive_frames);
+        }
+        assert!(handle.slow_resizes(budget));
+        let pending = handle.interactive_frames.0.lock();
+        assert_eq!(pending.metrics.consumed, 6);
+        assert_eq!(pending.metrics.size.calls, 6);
+        assert_eq!(pending.metrics.resize_batches.calls, 3);
+        assert_eq!(pending.metrics.resize_batches.recent.back(), Some(&4500));
+        drop(pending);
+        handle.record_test_resize(Duration::from_millis(2));
+        assert!(!handle.slow_resizes(budget));
+    }
+
+    #[test]
+    fn per_app_metrics_count_overwrites_and_bound_the_latency_history() {
+        let (handle, _rx) = AppThreadHandle::channel();
+        assert!(handle.frame_metrics().is_none());
+        for n in 1..=256 {
+            handle.record_test_resize(Duration::from_micros(n));
+            handle.send_interactive_frame(
+                WindowId::new(1, 1),
+                CGRect::ZERO,
+                true,
+                TransactionId::default(),
+                FrameSource::Ordinary,
+            );
+        }
+        let stats = handle.frame_metrics().unwrap();
+        assert_eq!(stats["published"], 256);
+        assert_eq!(stats["coalesced"], 255);
+        assert_eq!(stats["size"]["calls"], 256);
+        assert_eq!(stats["size"]["p50_us"], 192);
+        assert_eq!(stats["size"]["p95_us"], 250);
+        assert!(stats["position"]["p95_us"].is_null());
+        assert!(handle.slow_resizes(Duration::from_micros(250)));
+        handle.record_test_resize(Duration::from_micros(10));
+        assert!(!handle.slow_resizes(Duration::from_micros(250)));
+    }
+
+    #[test]
+    fn anchored_layout_resize_only_writes_the_changing_size() {
+        let mut hint = rect(20., 50., 600., 800.);
+        let window = FakeWindow {
+            frame: Cell::new(hint),
+            ..Default::default()
+        };
+        for width in [610., 620., 630.] {
+            let frame = rect(20., 50., width, 800.);
+            write_interactive_frame(&window, &mut hint, frame, true, FrameSource::Ordinary);
+            assert_eq!(window.frame.get(), frame);
+        }
+        assert_eq!(&*window.calls.borrow(), &["size", "size", "size"]);
+        let moved = rect(5., 50., 645., 800.);
+        write_interactive_frame(&window, &mut hint, moved, true, FrameSource::Ordinary);
+        assert_eq!(window.frame.get(), moved);
     }
 
     #[test]

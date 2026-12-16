@@ -9,20 +9,15 @@
 //! the outline from the layer's border properties, with no bitmap, so it costs the same whatever
 //! the window's size. Border windows are kept in a small pool and reused.
 //!
-//! The borders run on their own thread, a [`BorderThread`]. On every display tick the animation
-//! thread sends it the frames it just gave each moving window, and the borders follow. Creating a
-//! border window is a WindowServer round trip, slow while apps are launching, so it must never
-//! hold up the animation thread's next frame.
-//!
-//! A window that moves without wave, dragged by the user or moved by its app, is reported by
-//! WindowServer through [`window_moved`], and its border follows from there. The reactor learns of
-//! the move through Accessibility, which reads the frame back from the app and lags a frame or
-//! more behind.
+//! The border thread samples WindowServer bounds after native move notifications
+//! and app writes. An animation target can be several frames ahead of a slow app.
+//! Only the worker reads geometry, so it cannot stall the presenter or the app.
 
 use std::collections::hash_map::Entry;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
-use std::{iter, thread};
 
 use cgs::compositor::{
     CgsWindow, CgsWindowError, G_CONNECTION, WindowSurface, WindowTransaction,
@@ -35,7 +30,7 @@ use objc2_quartz_core::{CALayer, CAMediaTimingFunction, CATransaction, kCACorner
 use parking_lot::Mutex;
 
 use crate::actor::app::WindowId;
-use crate::common::collections::HashMap;
+use crate::common::collections::{HashMap, HashSet};
 use crate::common::config::BorderSettings;
 use crate::sys::geometry::SameAs;
 use crate::sys::skylight::{
@@ -59,7 +54,7 @@ const SPARE_BORDERS: usize = 4;
 pub struct BorderedWindow {
     pub wid: WindowId,
     pub wsid: WindowServerId,
-    /// Where the window rests. While it animates, its border follows the animated frame instead.
+    /// Layout hint on receipt, replaced with observed bounds on the border thread.
     pub frame: CGRect,
 }
 
@@ -141,151 +136,159 @@ pub(crate) fn draw_focused_outline(
     Some((style.width, style.radius))
 }
 
-/// What the animation thread sends the border thread.
-enum Update {
-    Scene(Option<BorderScene>),
-    /// The frames just sent to every moving window. Other windows are at rest.
-    Frames(Vec<(WindowId, CGRect)>),
-    /// WindowServer moved or resized this window.
-    Moved(WindowServerId),
+/// A scene is a complete snapshot. Only the newest one and the set of windows
+/// needing fresh bounds matter, even when many resize events arrive together.
+#[derive(Debug, Default)]
+struct Pending {
+    scene: Option<Option<BorderScene>>,
+    moved: HashSet<WindowServerId>,
 }
 
-/// The running border thread's inbox, for WindowServer's move reports.
-static MOVES_INBOX: Mutex<Option<crossbeam_channel::Sender<Update>>> = Mutex::new(None);
+#[derive(Clone, Debug)]
+struct Inbox {
+    pending: Arc<Mutex<Pending>>,
+    wake: crossbeam_channel::Sender<()>,
+}
 
-/// WindowServer moved or resized `wsid`: a drag, an app moving its own window, or one of wave's
-/// own moves. The border thread reads where the window is now and puts its border there, unless
-/// wave is animating that window, in which case its border follows the animation.
-pub fn window_moved(wsid: WindowServerId) {
-    if let Some(tx) = MOVES_INBOX.lock().as_ref() {
-        _ = tx.send(Update::Moved(wsid));
+impl Inbox {
+    fn channel() -> (Self, crossbeam_channel::Receiver<()>) {
+        let (wake, rx) = crossbeam_channel::bounded(1);
+        (Self { pending: Arc::default(), wake }, rx)
+    }
+
+    fn moved(&self, id: WindowServerId) {
+        if self.pending.lock().moved.insert(id) {
+            let _ = self.wake.try_send(());
+        }
     }
 }
 
-/// The animation thread's handle to the border thread. Dropping it ends the thread and releases
-/// every border window.
+static MOVES_INBOX: Mutex<Option<Inbox>> = Mutex::new(None);
+
+/// One dirty bit per window. Read its bounds after draining the batch so a late
+/// notification cannot rewind the border to an earlier position.
+pub fn window_moved(wsid: WindowServerId) {
+    if let Some(inbox) = MOVES_INBOX.lock().as_ref() {
+        inbox.moved(wsid);
+    }
+}
+
+/// Dropping the handle ends the thread and releases every border window.
 #[derive(Debug)]
 pub struct BorderThread {
-    tx: Option<crossbeam_channel::Sender<Update>>,
-    sent_frames: Vec<(WindowId, CGRect)>,
+    inbox: Option<Inbox>,
 }
 
 impl BorderThread {
     pub fn spawn() -> Self {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let spawned = thread::Builder::new().name("wave-borders".into()).spawn(move || run(&rx));
-        let tx = match spawned {
-            Ok(_) => {
-                *MOVES_INBOX.lock() = Some(tx.clone());
-                Some(tx)
-            }
-            Err(error) => {
-                tracing::warn!(%error, "border thread failed to start; no borders");
-                None
-            }
-        };
-        Self { tx, sent_frames: Vec::new() }
+        let (inbox, rx) = Inbox::channel();
+        let pending = Arc::clone(&inbox.pending);
+        let spawned = thread::Builder::new()
+            .name("wave-borders".into())
+            .spawn(move || run(&rx, &pending));
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "border thread failed to start; no borders");
+            return Self { inbox: None };
+        }
+        *MOVES_INBOX.lock() = Some(inbox.clone());
+        Self { inbox: Some(inbox) }
     }
 
-    pub fn set_scene(&self, scene: Option<BorderScene>) { self.send(Update::Scene(scene)); }
-
-    /// Sends this tick's frames for moving windows, unless they're the same as last tick's.
-    pub fn follow(&mut self, frames: Vec<(WindowId, CGRect)>) {
-        if frames != self.sent_frames {
-            self.sent_frames.clone_from(&frames);
-            self.send(Update::Frames(frames));
+    pub fn set_scene(&self, scene: Option<BorderScene>) {
+        if let Some(inbox) = &self.inbox {
+            inbox.pending.lock().scene = Some(scene);
+            let _ = inbox.wake.try_send(());
         }
     }
 
-    fn send(&self, update: Update) {
-        if let Some(tx) = &self.tx {
-            // The thread only stops when this handle drops.
-            _ = tx.send(update);
+    /// Legacy frame hints only request a refresh. Requested positions may still
+    /// be queued in the target app.
+    pub fn follow(&mut self, frames: Vec<(WindowId, CGRect)>) {
+        if let Some(inbox) = &self.inbox {
+            for (wid, _) in frames {
+                inbox.moved(wid.into());
+            }
         }
     }
 }
 
 impl Drop for BorderThread {
     fn drop(&mut self) {
-        // The inbox's copy of the sender would keep the thread alive.
         let mut inbox = MOVES_INBOX.lock();
-        if let (Some(ours), Some(registered)) = (&self.tx, inbox.as_ref())
-            && ours.same_channel(registered)
+        if let (Some(ours), Some(registered)) = (&self.inbox, inbox.as_ref())
+            && ours.wake.same_channel(&registered.wake)
         {
             *inbox = None;
         }
     }
 }
 
-/// Applies updates as fast as WindowServer allows. Updates that queued meanwhile are taken
-/// together: every scene in order, then only the newest frames.
-fn run(rx: &crossbeam_channel::Receiver<Update>) {
+fn run(rx: &crossbeam_channel::Receiver<()>, pending: &Mutex<Pending>) {
     let mut follower = BorderFollower::default();
-    let mut latest = Latest::default();
-    while let Ok(first) = rx.recv() {
-        for update in iter::once(first).chain(rx.try_iter()) {
-            match update {
-                Update::Scene(scene) => {
-                    latest.keep_only(|wid| {
-                        scene
-                            .as_ref()
-                            .is_some_and(|scene| scene.windows.iter().any(|w| w.wid == wid))
-                    });
-                    follower.set_scene(scene);
-                }
-                Update::Frames(frames) => latest.animate(frames),
-                Update::Moved(wsid) => {
-                    if let Some(wid) =
-                        follower.window_for(wsid).filter(|wid| latest.takes_report(*wid))
-                        && let Some(info) = window_server::get_window(wsid)
-                    {
-                        latest.report(wid, info.frame);
-                    }
+    let mut batch = Pending::default();
+    let mut changed = Vec::new();
+    let read = |id| window_server::window_bounds(id).ok();
+    while rx.recv().is_ok() {
+        // Reuse both sets. Release the producer lock before calling WindowServer.
+        std::mem::swap(&mut batch, &mut *pending.lock());
+        if let Some(mut scene) = batch.scene.take() {
+            if let Some(scene) = &mut scene {
+                let previous =
+                    follower.scene.as_ref().map_or(&[][..], |old| old.windows.as_slice());
+                for window in &mut scene.windows {
+                    window.refresh(previous, read);
                 }
             }
+            follower.set_scene(scene);
+            follower.follow(None);
+        } else if let Some(scene) = &mut follower.scene {
+            changed.clear();
+            for id in &batch.moved {
+                if let Some(&index) = follower.by_server.get(id)
+                    && let Some(window) = scene.windows.get_mut(index)
+                    && window.refresh(&[], read)
+                {
+                    changed.push(index);
+                }
+            }
+            if !changed.is_empty() {
+                follower.follow(Some(&changed));
+            }
         }
-        follower.follow(|wid| latest.frame(wid));
+        batch.moved.clear();
     }
 }
 
-/// Frames newer than the scene's, which waits for Accessibility.
-#[derive(Default)]
-struct Latest {
-    /// The frames wave just sent to the windows it's animating.
-    moving: HashMap<WindowId, CGRect>,
-    /// Where WindowServer last reported each window at rest. It stands until wave moves the window.
-    reported: HashMap<WindowId, CGRect>,
-}
-
-impl Latest {
-    fn animate(&mut self, frames: Vec<(WindowId, CGRect)>) {
-        self.moving = frames.into_iter().collect();
-        self.reported.retain(|wid, _| !self.moving.contains_key(wid));
-    }
-
-    /// False while wave animates `wid`: WindowServer's reports trail the frames wave sends and
-    /// would pull the border back.
-    fn takes_report(&self, wid: WindowId) -> bool { !self.moving.contains_key(&wid) }
-
-    fn report(&mut self, wid: WindowId, frame: CGRect) {
-        if self.takes_report(wid) {
-            self.reported.insert(wid, frame);
+impl BorderedWindow {
+    /// Keep the last observation through transient lookup failures, including
+    /// when a new scene already contains the final destination.
+    fn refresh(
+        &mut self,
+        previous: &[Self],
+        read: impl FnOnce(WindowServerId) -> Option<CGRect>,
+    ) -> bool {
+        let observed = read(self.wsid)
+            .filter(|frame| frame.size.width > 0. && frame.size.height > 0.)
+            .or_else(|| {
+                previous
+                    .iter()
+                    .find(|w| w.wid == self.wid && w.wsid == self.wsid)
+                    .map(|w| w.frame)
+            });
+        if let Some(frame) = observed
+            && frame != self.frame
+        {
+            self.frame = frame;
+            return true;
         }
-    }
-
-    /// Forgets the reports for windows that left the scene.
-    fn keep_only(&mut self, in_scene: impl Fn(WindowId) -> bool) {
-        self.reported.retain(|wid, _| in_scene(*wid));
-    }
-
-    fn frame(&self, wid: WindowId) -> Option<CGRect> {
-        self.moving.get(&wid).or_else(|| self.reported.get(&wid)).copied()
+        false
     }
 }
 
 /// Owns the borders and keeps each on its window's current frame.
 #[derive(Default)]
 struct BorderFollower {
+    by_server: HashMap<WindowServerId, usize>,
     borders: HashMap<WindowId, Border>,
     spare: Vec<Border>,
     scene: Option<BorderScene>,
@@ -294,6 +297,7 @@ struct BorderFollower {
 impl BorderFollower {
     /// Shows `scene`, or with `None` releases every border window.
     fn set_scene(&mut self, scene: Option<BorderScene>) {
+        self.by_server.clear();
         let Some(scene) = scene else {
             self.borders.clear();
             self.spare.clear();
@@ -304,15 +308,14 @@ impl BorderFollower {
             self.set_scene(None);
             return;
         };
+        self.by_server
+            .extend(scene.windows.iter().enumerate().map(|(index, window)| (window.wsid, index)));
+        let present: HashSet<_> = scene.windows.iter().map(|window| window.wid).collect();
         let focus_moved = self.scene.as_ref().is_none_or(|old| old.focused != scene.focused);
         let result = autoreleasepool(|_| -> Result<(), CgsWindowError> {
             // Windows that left the scene give their borders back to the pool.
-            let gone: Vec<WindowId> = self
-                .borders
-                .keys()
-                .filter(|wid| !scene.windows.iter().any(|w| w.wid == **wid))
-                .copied()
-                .collect();
+            let gone: Vec<WindowId> =
+                self.borders.keys().filter(|wid| !present.contains(*wid)).copied().collect();
             for wid in gone {
                 if let Some(mut border) = self.borders.remove(&wid) {
                     border.hide();
@@ -360,14 +363,8 @@ impl BorderFollower {
         self.scene = Some(scene);
     }
 
-    /// The bordered window WindowServer knows as `wsid`.
-    fn window_for(&self, wsid: WindowServerId) -> Option<WindowId> {
-        self.scene.as_ref()?.windows.iter().find(|w| w.wsid == wsid).map(|w| w.wid)
-    }
-
-    /// Moves each border to its window. `current` gives a window's frame when it's newer than the
-    /// scene's: the frame a moving window was just sent, or where WindowServer saw it last.
-    fn follow(&mut self, current: impl Fn(WindowId) -> Option<CGRect>) {
+    /// Commit all observed positions and sizes together.
+    fn follow(&mut self, changed: Option<&[usize]>) {
         let Some(scene) = &self.scene else { return };
         let Some(style) = Style::new(&scene.settings, &scene.system) else {
             return;
@@ -377,13 +374,19 @@ impl BorderFollower {
         let result = autoreleasepool(|_| -> Result<(), CgsWindowError> {
             let mut moves = Moves::default();
             with_disabled_actions(|| -> Result<(), CgsWindowError> {
-                for window in &scene.windows {
+                let mut place = |window: &BorderedWindow| -> Result<(), CgsWindowError> {
                     if let Some(border) = self.borders.get_mut(&window.wid) {
-                        let target = current(window.wid).unwrap_or(window.frame);
-                        border.place(target, style, &mut moves)?;
+                        border.place(window.frame, style, &mut moves)?;
                     }
+                    Ok(())
+                };
+                match changed {
+                    Some(indices) => indices
+                        .iter()
+                        .filter_map(|&i| scene.windows.get(i))
+                        .try_for_each(&mut place),
+                    None => scene.windows.iter().try_for_each(&mut place),
                 }
-                Ok(())
             })?;
             moves.commit();
             Ok(())
@@ -646,26 +649,40 @@ mod tests {
     fn rect(x: f64) -> CGRect { CGRect::new(CGPoint::new(x, 0.0), CGSize::new(100.0, 100.0)) }
 
     #[test]
-    fn a_window_moved_without_wave_takes_its_border_until_wave_moves_it() {
+    fn a_lagging_window_owns_its_border_through_the_last_frame() {
         let wid = WindowId::new(1, 1);
-        let mut latest = Latest::default();
-        assert_eq!(latest.frame(wid), None);
+        let old = BorderedWindow {
+            wid,
+            wsid: wid.into(),
+            frame: rect(10.),
+        };
+        let mut next = BorderedWindow { frame: rect(90.), ..old };
+        next.refresh(&[old], |_| None);
+        assert_eq!(next.frame, rect(10.));
+        next.refresh(&[], |_| Some(rect(40.)));
+        assert_eq!(next.frame, rect(40.));
+        assert!(!next.refresh(&[], |_| None));
+        assert_eq!(next.frame, rect(40.));
+        let mut clamped = rect(90.);
+        clamped.size.width = 98.;
+        next.refresh(&[], |_| Some(clamped));
+        assert_eq!(next.frame, clamped);
+    }
 
-        latest.report(wid, rect(10.0));
-        assert_eq!(latest.frame(wid), Some(rect(10.0)));
-
-        // Mid-animation reports trail the frames wave sends, so they're ignored.
-        latest.animate(vec![(wid, rect(50.0))]);
-        latest.report(wid, rect(40.0));
-        assert_eq!(latest.frame(wid), Some(rect(50.0)));
-
-        // At rest again, the scene holds until WindowServer reports a move.
-        latest.animate(Vec::new());
-        assert_eq!(latest.frame(wid), None);
-        latest.report(wid, rect(60.0));
-        assert_eq!(latest.frame(wid), Some(rect(60.0)));
-
-        latest.keep_only(|_| false);
-        assert_eq!(latest.frame(wid), None);
+    #[test]
+    fn a_burst_of_frame_hints_needs_one_wake_and_one_read_per_window() {
+        let (inbox, rx) = Inbox::channel();
+        let mut worker = BorderThread { inbox: Some(inbox.clone()) };
+        let wid = WindowId::new(1, 1);
+        for _ in 0..240 {
+            worker.follow(vec![(wid, rect(90.))]);
+            inbox.moved(WindowServerId::new(2));
+        }
+        assert_eq!(rx.len(), 1);
+        assert_eq!(inbox.pending.lock().moved.len(), 2);
+        rx.recv().unwrap();
+        inbox.pending.lock().moved.clear();
+        inbox.moved(wid.into());
+        assert_eq!(rx.len(), 1);
     }
 }

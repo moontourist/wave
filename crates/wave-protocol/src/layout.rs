@@ -3,15 +3,15 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Axis along which a layout divides its children.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Orientation {
+    /// Children sit side by side.
+    #[default]
     Horizontal,
+    /// Children sit above one another.
     Vertical,
-}
-
-impl Default for Orientation {
-    fn default() -> Self { Self::Horizontal }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -57,9 +57,13 @@ impl Direction {
         }
     }
 
+    /// Steps cyclically through a row. Empty rows and vertical moves return zero.
+    #[must_use]
     pub fn step(self, index: usize, len: usize) -> usize {
+        let Some(index) = index.checked_rem(len) else { return 0 };
         match self {
-            Self::Left => (index + len - 1) % len,
+            Self::Left if index == 0 => len - 1,
+            Self::Left => index - 1,
             Self::Right => (index + 1) % len,
             Self::Up | Self::Down => 0,
         }
@@ -194,6 +198,18 @@ impl fmt::Display for LayoutMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cyclic_navigation_handles_empty_and_extreme_indices() {
+        for direction in [Direction::Left, Direction::Right] {
+            assert_eq!(direction.step(4, 0), 0, "{direction:?}");
+            assert_eq!(direction.step(usize::MAX, 1), 0, "{direction:?}");
+        }
+        assert_eq!(Direction::Left.step(0, 4), 3);
+        assert_eq!(Direction::Right.step(3, 4), 0);
+        assert_eq!(Direction::Left.step(usize::MAX, 4), 2);
+        assert_eq!(Direction::Right.step(usize::MAX, 4), 0);
+    }
 
     #[test]
     fn direction_parses_wire_names_and_rejects_others() {

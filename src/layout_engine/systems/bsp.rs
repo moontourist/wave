@@ -6,8 +6,7 @@ use crate::actor::app::{WindowId, pid_t};
 use crate::common::collections::{HashMap, HashSet};
 use crate::common::config::WindowInsertionPoint;
 use crate::layout_engine::systems::constraints::{
-    AxisConstraints, ConstraintCache, UNCONSTRAINED, container_axis_constraints, on_axis,
-    solve_axis_lengths,
+    self, AxisConstraints, ConstraintCache, UNCONSTRAINED, container_axis_constraints, on_axis,
 };
 use crate::layout_engine::systems::{
     LayoutSystem, WindowLayoutConstraints, reconcile_app_membership,
@@ -89,8 +88,10 @@ impl BspLayoutSystem {
         while let Some(parent) = current.parent(&self.tree.map) {
             if let Some(NodeKind::Split { orientation, ratio }) = self.kind.get(parent) {
                 if *orientation == direction.orientation() {
-                    let children: Vec<_> = parent.children(&self.tree.map).collect();
-                    if let &[first, second] = children.as_slice() {
+                    let mut children = parent.children(&self.tree.map);
+                    if let (Some(first), Some(second), None) =
+                        (children.next(), children.next(), children.next())
+                    {
                         let is_first = first == current;
                         let target_child = match direction {
                             Direction::Left | Direction::Up => {
@@ -139,25 +140,20 @@ impl BspLayoutSystem {
         match self.kind.get(root) {
             Some(NodeKind::Leaf { .. }) => root,
             Some(NodeKind::Split { orientation, ratio }) => {
-                let children: Vec<_> = root.children(&self.tree.map).collect();
-                if children.is_empty() {
-                    return root;
-                }
-
                 let target_child = if *orientation == direction.orientation() {
                     match direction {
-                        Direction::Left | Direction::Up => children.last().copied(),
-                        Direction::Right | Direction::Down => children.first().copied(),
+                        Direction::Left | Direction::Up => root.last_child(&self.tree.map),
+                        Direction::Right | Direction::Down => root.first_child(&self.tree.map),
                     }
                 } else {
                     let ratio = f64::from(*ratio);
                     // Choose the adjacent side and express the anchor within that child.
                     if anchor <= ratio {
                         anchor /= ratio;
-                        children.first().copied()
+                        root.first_child(&self.tree.map)
                     } else {
                         anchor = (anchor - ratio) / (1.0 - ratio);
-                        children.last().copied()
+                        root.last_child(&self.tree.map)
                     }
                 };
 
@@ -176,17 +172,15 @@ impl BspLayoutSystem {
             Some(NodeKind::Leaf { window: Some(_), .. }) => self.participating_window(node),
             Some(NodeKind::Leaf { .. }) => None,
             Some(NodeKind::Split { .. }) => {
-                let mut children: Vec<_> = node.children(&self.tree.map).collect();
+                let search = |child| self.window_in_direction_from(child, direction);
                 match direction {
-                    Direction::Left | Direction::Up => children.reverse(),
-                    Direction::Right | Direction::Down => {}
-                }
-                for child in children {
-                    if let Some(window) = self.window_in_direction_from(child, direction) {
-                        return Some(window);
+                    Direction::Left | Direction::Up => {
+                        node.children_rev(&self.tree.map).find_map(search)
+                    }
+                    Direction::Right | Direction::Down => {
+                        node.children(&self.tree.map).find_map(search)
                     }
                 }
-                None
             }
             None => None,
         }
@@ -683,8 +677,8 @@ impl BspLayoutSystem {
                     };
                     let (first_min, first_fixed, first_max, first_can_grow) = axis(first_node);
                     let (second_min, second_fixed, second_max, second_can_grow) = axis(second_node);
-                    let solved = solve_axis_lengths(
-                        &[
+                    let [first, second] = constraints::solve_split(
+                        [
                             AxisConstraints {
                                 min: first_min,
                                 fixed: first_fixed,
@@ -702,10 +696,7 @@ impl BspLayoutSystem {
                         ],
                         available,
                     );
-                    (
-                        solved.first().copied().unwrap_or(available * (*ratio as f64)),
-                        solved.get(1).copied().unwrap_or(0.0),
-                    )
+                    (first, second)
                 } else {
                     let first_len_f = available * (*ratio as f64);
                     let first_len = first_len_f.max(0.0);

@@ -2,6 +2,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::process;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use objc2::MainThreadMarker;
 use objc2_application_services::AXUIElement;
@@ -116,18 +117,12 @@ fn spawn_supervised<F: Future<Output = ()> + 'static>(
         .unwrap_or_else(|error| panic!("failed to spawn {name} thread: {error}"));
 }
 
-#[expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "startup failures are fatal; the panic hook logs them and launchd restarts wave"
-)]
-fn main() {
+fn main() -> anyhow::Result<()> {
     let entry = wave_wm::ui::settings::timing::start();
     let opt = Cli::parse();
 
     if let Some(pid) = opt.recover_windows {
-        wave_wm::sys::window_recovery::run(pid).expect("window recovery failed");
-        return;
+        return wave_wm::sys::window_recovery::run(pid).context("window recovery failed");
     }
     sigpipe::reset();
 
@@ -157,7 +152,7 @@ fn main() {
     log::init_logging();
     install_panic_hook();
 
-    let mtm = MainThreadMarker::new().unwrap();
+    let mtm = MainThreadMarker::new().context("wave must start on the main thread")?;
     {
         use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
         let app = NSApplication::sharedApplication(mtm);
@@ -186,7 +181,7 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Wave
 
     let config_path = opt.config.clone().unwrap_or_else(|| config_file());
     let mut config = if config_path.exists() {
-        Config::read(&config_path).unwrap()
+        Config::read(&config_path).with_context(|| format!("loading {}", config_path.display()))?
     } else {
         Config::default()
     };
@@ -278,7 +273,7 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Wave
     };
 
     let _window_recovery =
-        wave_wm::sys::window_recovery::start().expect("could not start window recovery");
+        wave_wm::sys::window_recovery::start().context("could not start window recovery")?;
 
     let mach_bridge_rx = broadcast_rx;
 
@@ -441,6 +436,7 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Wave
             supervise("process_actor", process_actor.run()),
         );
     });
+    Ok(())
 }
 
 #[cfg(panic = "unwind")]

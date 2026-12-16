@@ -44,6 +44,11 @@ pub fn handle_command_layout(
     } = payload;
     info!(?cmd);
     let is_move_node = matches!(cmd, LayoutCommand::MoveNode(_));
+    let explicit_reflow = matches!(
+        cmd,
+        LayoutCommand::SetWorkspaceLayout { .. }
+            | LayoutCommand::MoveWindowToWorkspace { follow: false, .. }
+    );
     let is_selection_command = matches!(cmd, LayoutCommand::Ascend | LayoutCommand::Descend);
     let is_focus_command = matches!(
         cmd,
@@ -121,6 +126,10 @@ pub fn handle_command_layout(
         return Ok(EventOutcome::no_change());
     }
 
+    if explicit_reflow && response.changed {
+        // An explicit edit supersedes the instant settling pass of the previous switch.
+        workspace_switch.active_workspace_switch = None;
+    }
     // Only begin the switch lifecycle once a real transition has been produced.
     if is_workspace_switch && response.changed {
         workspace_switch.start_workspace_switch(WorkspaceSwitchOrigin::Manual);

@@ -154,7 +154,7 @@ pub fn run(ui: Ui) {
             "startup does not construct the Layouts workspace"
         );
         late_runtime_populates_picker(&settings, &mut pending);
-        let search = find::<objc2_app_kit::NSSearchField>(&root).unwrap();
+        let search = named::<objc2_app_kit::NSSearchField>(&root, "Search settings").unwrap();
         change_text(&search, "focus follows pointer");
         assert!(
             named::<NSTableView>(&root, "Settings categories").is_none(),
@@ -1810,9 +1810,12 @@ fn interface_controls(
     assert!(!source.settings.ui.mission_control.window_previews);
     toggle("Fade transitions", true);
     commit(&mut source, pending);
-    let duration = named::<NSSlider>(&root, "Fade duration").unwrap();
+    let duration = named::<NSSlider>(&root, "Animation duration").unwrap();
     assert!(duration.isEnabled());
     toggle("Fade transitions", false);
+    commit(&mut source, pending);
+    assert!(duration.isEnabled(), "camera navigation still uses the duration");
+    toggle("Enabled", false);
     commit(&mut source, pending);
     assert!(!duration.isEnabled());
 
@@ -1825,15 +1828,20 @@ fn interface_controls(
     );
     toggle("Enabled", true);
     commit(&mut source, pending);
-    let placement = named::<NSPopUpButton>(&root, "Horizontal placement").unwrap();
-    choose(&placement, 1);
+    let choose_placement = |title| {
+        let control = named::<NSSegmentedControl>(&root, title).unwrap();
+        control.setSelectedSegment(1);
+        // SAFETY: The action and target are installed together on this placement control.
+        assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
+        control
+    };
+    let placement = choose_placement("Horizontal placement");
     commit(&mut source, pending);
     assert_eq!(
         source.settings.ui.stack_line.horiz_placement,
         HorizontalPlacement::Bottom
     );
-    let vertical = named::<NSPopUpButton>(&root, "Vertical placement").unwrap();
-    choose(&vertical, 1);
+    choose_placement("Vertical placement");
     commit(&mut source, pending);
     assert_eq!(
         source.settings.ui.stack_line.vert_placement,

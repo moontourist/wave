@@ -873,8 +873,13 @@ impl Reactor {
             .window_counts(&self.state.windows)
             .map(|(id, count)| (format!("{id:?}"), count))
             .collect();
+        let frames: Vec<_> = self.app_manager.apps.iter().filter_map(|(pid, app)| {
+            let stats = app.handle.frame_metrics()?;
+            Some(serde_json::json!({"pid": pid, "bundle_id": app.info.bundle_id, "frames": stats}))
+        }).collect();
         serde_json::json!({
-               "windows_managed": self.state.windows.tracked_window_count(),
+            "interactive_frames": frames,
+            "windows_managed": self.state.windows.tracked_window_count(),
             "workspaces": workspaces.workspaces.len(),
             "applications": self.app_manager.apps.len(),
             "screens": self.space_state.screens.len(),

@@ -45,6 +45,7 @@ thread_local! {
     static TEST_WINDOW_ORDER_QUERY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_WINDOW_SPACES_OVERRIDE: RefCell<HashMap<u32, Vec<u64>>> = RefCell::new(HashMap::default());
     static TEST_WINDOW_ORDERED_IN_OVERRIDE: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::default());
+    pub(crate) static TEST_CURSOR_WINDOW: std::cell::Cell<Option<WindowServerId>> = const { std::cell::Cell::new(None) };
     static TEST_CURSOR_LOCATION_OVERRIDE: std::cell::Cell<Option<CGPoint>> = const { std::cell::Cell::new(None) };
 }
 
@@ -636,6 +637,14 @@ pub fn get_windows(ids: &[WindowServerId]) -> Vec<WindowServerInfo> {
     out
 }
 
+/// Read just the current on-screen bounds without building a metadata query.
+pub(crate) fn window_bounds(id: WindowServerId) -> Result<CGRect, i32> {
+    let mut frame = CGRect::default();
+    // SAFETY: G_CONNECTION is the process's SkyLight connection and the output lives through the call.
+    let code = unsafe { CGSGetWindowBounds(*G_CONNECTION, id.as_u32(), &mut frame) };
+    if code == 0 { Ok(frame) } else { Err(code) }
+}
+
 pub fn get_window(id: WindowServerId) -> Option<WindowServerInfo> {
     get_window_with_transient(id).map(|(info, _)| info)
 }
@@ -833,6 +842,10 @@ pub fn current_cursor_location() -> Result<CGPoint, CGError> {
 }
 
 pub fn window_under_cursor() -> Option<WindowServerId> {
+    #[cfg(test)]
+    if let Some(id) = TEST_CURSOR_WINDOW.with(std::cell::Cell::get) {
+        return Some(id);
+    }
     let point = current_cursor_location().ok()?;
     get_window_at_point(point)
 }

@@ -10,9 +10,16 @@ use crate::common::collections::HashSet;
 use crate::sys::hotkey::Hotkey;
 
 impl Config {
+    /// Loads a startup configuration with the same checks as a live reload.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read, parsed or validated.
     pub fn read(path: &Path) -> anyhow::Result<Config> {
         let buf = std::fs::read_to_string(path)?;
-        Self::parse(&buf)
+        let config = Self::parse(&buf)?;
+        let issues = config.validate();
+        anyhow::ensure!(issues.is_empty(), "{}", issues.join("; "));
+        Ok(config)
     }
 
     #[expect(
