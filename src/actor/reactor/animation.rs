@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use tracing::{debug, trace};
 
 use super::TransactionId;
+use super::pop_in::resize::Playback;
 use crate::actor::app::{AppThreadHandle, FrameMode, FrameSource, Request, WindowId, pid_t};
 use crate::actor::gesture::{Context, Control};
 use crate::actor::reactor::Reactor;
@@ -116,14 +117,9 @@ type Frame = (WindowId, CGRect, bool, TransactionId, FrameSource);
 #[derive(Debug, Default)]
 struct FrameBatch(HashMap<(pid_t, bool), (AppThreadHandle, Vec<Frame>)>);
 impl FrameBatch {
-    fn extend(
-        &mut self,
-        handle: &AppThreadHandle,
-        pid: pid_t,
-        frames: impl Iterator<Item = Frame>,
-    ) {
+    fn pending(&mut self, handle: &AppThreadHandle, pid: pid_t) -> Option<&mut Vec<Frame>> {
         if !handle.can_write_frames() {
-            return;
+            return None;
         }
         let (actor, pending) = self
             .0
@@ -132,7 +128,7 @@ impl FrameBatch {
         if !actor.same_actor(handle) || !actor.can_write_frames() {
             *actor = handle.clone();
         }
-        pending.extend(frames);
+        Some(pending)
     }
 
     fn flush(&mut self) {
@@ -156,8 +152,8 @@ struct ActiveAnimation {
     started: Instant,
     progress: f64,
     next_sample: Instant,
+    shared_resize: Option<ResizeClock>,
     ended: bool,
-    alternate: bool,
 }
 
 #[derive(Debug)]
@@ -233,6 +229,7 @@ struct PresentedWindow {
     announced: bool,
     /// Spring motion's speed, carried into the next transition when this one is interrupted.
     velocity: Velocity,
+    last_paced_resize: Option<Instant>,
 }
 
 /// Derivatives in points per second. Origin + extent gives the far edge's velocity.
@@ -251,13 +248,101 @@ struct Velocity {
 /// target before the last frame places it exactly.
 const SPRING_SETTLE: f64 = 9.23;
 
-/// Where a critically damped spring with angular frequency `omega` is, and how fast it moves,
-/// `t` seconds after leaving `from` at speed `v0` toward `to`.
+/// All axes of a transition share one decay calculation per display tick.
+#[derive(Clone, Copy, Debug)]
+struct SpringSample {
+    omega: f64,
+    elapsed: f64,
+    decay: f64,
+}
+
+impl SpringSample {
+    fn new(omega: f64, elapsed: f64) -> Self {
+        Self {
+            omega,
+            elapsed,
+            decay: (-omega * elapsed).exp(),
+        }
+    }
+
+    fn axis(self, from: f64, velocity: f64, to: f64) -> (f64, f64) {
+        let offset = from - to;
+        let slope = velocity + self.omega * offset;
+        let displacement = offset + slope * self.elapsed;
+        (
+            to + displacement * self.decay,
+            (slope - self.omega * displacement) * self.decay,
+        )
+    }
+}
+
 fn spring(from: f64, v0: f64, to: f64, omega: f64, t: f64) -> (f64, f64) {
-    let c1 = from - to;
-    let c2 = v0 + omega * c1;
-    let decay = (-omega * t).exp();
-    (to + (c1 + c2 * t) * decay, (c2 - omega * (c1 + c2 * t)) * decay)
+    SpringSample::new(omega, t).axis(from, v0, to)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ResizeTick {
+    PerApp { target: Instant, period: Duration },
+    Hold,
+}
+
+/// Keep coupled tiles on the same display ticks. After detecting sustained
+/// load, keep the selected cadence until this transition ends or refresh changes.
+#[derive(Debug, Default)]
+struct ResizeClock {
+    last: Option<Instant>,
+    cadence: Option<(Duration, Duration)>,
+}
+
+impl ResizeClock {
+    fn for_transition(animation: &Animation) -> Option<Self> {
+        if !animation.adaptive_resize || animation.interval.is_some() {
+            return None;
+        }
+        let reshapes = animation.windows.iter().any(|w| {
+            let from = w.from.size;
+            let to = w.to.size;
+            (from.width < to.width && from.height > to.height)
+                || (from.width > to.width && from.height < to.height)
+        });
+        let split = matches!(animation.windows.as_slice(), [a, b]
+            if super::pop_in::resize::split_bounds([(a.wid, a.from, a.to), (b.wid, b.from, b.to)]).is_some());
+        (reshapes || split).then(Self::default)
+    }
+
+    fn due(&mut self, windows: &[PresentedWindow], now: Instant, period: Duration) -> bool {
+        if self.cadence.is_some_and(|(base, _)| base.abs_diff(period) > base / 8) {
+            self.cadence = None;
+            self.last = None;
+        }
+        if self.cadence.is_none() {
+            // Avoid introducing a cadence below roughly 60 Hz on a fast display.
+            let cost = windows
+                .chunk_by(|a, b| a.wid.pid == b.wid.pid)
+                .filter_map(|app| {
+                    let tile = app.iter().find(|w| !w.from.size.same_as(w.to.size))?;
+                    tile.handle.resize_spacing(period)
+                })
+                .max();
+            if let Some(cost) = cost {
+                let mut stride = 1;
+                while stride < 4
+                    && period.saturating_mul(stride) < cost
+                    && period.saturating_mul(stride + 1) <= Duration::from_millis(17)
+                {
+                    stride += 1;
+                }
+                self.cadence = Some((period, period.saturating_mul(stride)));
+            }
+        }
+        if let (Some(last), Some((base, spacing))) = (self.last, self.cadence)
+            && now.saturating_duration_since(last).saturating_add(base / 2) < spacing
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -266,9 +351,8 @@ enum Sample<'a> {
         progress: f64,
         eased: f64,
         scale: Option<f64>,
-        skip_slow: Option<Duration>,
-        /// Angular frequency and elapsed seconds for spring motion.
-        spring: Option<(f64, f64)>,
+        pacing: Option<ResizeTick>,
+        spring: Option<SpringSample>,
     },
     Viewport {
         presentation: &'a ViewportPresentation,
@@ -326,10 +410,10 @@ impl PresentedWindow {
                 ..
             } => {
                 let mut frame = interpolate_frame(self.from, self.to, eased);
-                if let Some((omega, elapsed)) = motion {
+                if let Some(motion) = motion {
                     let (start, v0) = (self.from.origin, self.velocity.start);
-                    let (x, vx) = spring(start.x, v0.x, self.to.origin.x, omega, elapsed);
-                    let (y, vy) = spring(start.y, v0.y, self.to.origin.y, omega, elapsed);
+                    let (x, vx) = motion.axis(start.x, v0.x, self.to.origin.x);
+                    let (y, vy) = motion.axis(start.y, v0.y, self.to.origin.y);
                     frame.origin = if progress >= 1.0 {
                         self.to.origin
                     } else {
@@ -343,7 +427,7 @@ impl PresentedWindow {
                         if a == b {
                             return (a, 0.);
                         }
-                        let (value, velocity) = spring(a, v, b, omega, elapsed);
+                        let (value, velocity) = motion.axis(a, v, b);
                         let bounded = value.clamp(a.min(b), a.max(b));
                         (bounded, if bounded == value { velocity } else { 0. })
                     };
@@ -408,20 +492,46 @@ fn stage_windows(windows: &mut [PresentedWindow], sample: Sample<'_>, frames: &m
         a.wid.pid == b.wid.pid && a.handle.constrains_scrolling() == b.handle.constrains_scrolling()
     }) {
         // chunk_by_mut never yields an empty group.
-        let Some((handle, pid)) = group.first().map(|w| (w.handle.clone(), w.wid.pid)) else {
+        let Some(first) = group.first() else {
             continue;
         };
-        if let Sample::Transition { skip_slow: Some(budget), .. } = sample
-            && group.iter().any(|w| !w.from.size.same_as(w.to.size))
-            && handle.slow_resizes(budget)
-        {
+        let Some(pending) = frames.pending(&first.handle, first.wid.pid) else {
             continue;
-        }
-        frames.extend(
-            &handle,
-            pid,
-            group.iter_mut().filter_map(|window| window.sample(sample)),
-        );
+        };
+        let pacing = if let Sample::Transition {
+            pacing: Some(ResizeTick::PerApp { target, period }),
+            ..
+        } = sample
+            && group.iter().any(|w| !w.from.size.same_as(w.to.size))
+        {
+            first.handle.resize_spacing(period).map(|spacing| (target, spacing))
+        } else {
+            None
+        };
+        let hold = matches!(sample, Sample::Transition {
+            pacing: Some(ResizeTick::Hold),
+            ..
+        });
+        pending.extend(group.iter_mut().filter_map(|window| {
+            if hold && !window.from.size.same_as(window.to.size) {
+                return None;
+            }
+            if let Some((now, spacing)) = pacing
+                && !window.from.size.same_as(window.to.size)
+            {
+                if window
+                    .last_paced_resize
+                    .is_some_and(|last| now.saturating_duration_since(last) < spacing)
+                {
+                    return None;
+                }
+                let frame = window.sample(sample)?;
+                window.last_paced_resize = Some(now);
+                return Some(frame);
+            }
+            window.last_paced_resize = None;
+            window.sample(sample)
+        }));
     }
 }
 
@@ -780,6 +890,7 @@ impl Reactor {
                 });
                 Some(PresentedWindow {
                     velocity: Velocity::default(),
+                    last_paced_resize: None,
                     handle: app.handle.with_scrolling_bounds(bound),
                     wid,
                     wsid: window.info.sys_id,
@@ -1200,6 +1311,7 @@ impl AnimationManager {
             return false;
         };
         anim.display = screen.id.as_u32();
+        let tile_screen = screen.frame;
         anim.scale = (screen.backing_scale.is_finite() && screen.backing_scale >= 1.)
             .then_some(screen.backing_scale);
         anim.adaptive_resize = reactor.config.settings.adaptive_resize && anim.interval.is_none();
@@ -1288,10 +1400,14 @@ impl AnimationManager {
                 }
             } else if is_active {
                 trace!(?wid, ?current_frame, ?target_frame, "Animating visible window");
-                let handle = app_state.handle.with_scrolling_bounds(
-                    bounds
-                        .filter(|_| !reactor.layout_manager.layout_engine.is_window_floating(wid)),
-                );
+                let handle = if let Some(bounds) = bounds {
+                    app_state.handle.with_scrolling_bounds(
+                        (!reactor.layout_manager.layout_engine.is_window_floating(wid))
+                            .then_some(bounds),
+                    )
+                } else {
+                    app_state.handle.with_tile_screen(tile_screen)
+                };
                 anim.add_window(&handle, wid, current_frame, target_frame, txid);
             } else {
                 anim.mark_handled(wid);
@@ -1727,16 +1843,28 @@ impl ActiveAnimation {
         let started = Instant::now();
         let next_sample = started + animation.interval.unwrap_or_default();
         Some(Self {
+            shared_resize: ResizeClock::for_transition(&animation),
             animation,
             started,
             progress: 0.0,
             next_sample,
             ended: false,
-            alternate: false,
         })
     }
 
     fn send_frame(&mut self, now: Instant, interval: Duration, frames: &mut FrameBatch) {
+        if let Some(overlay) = &self.animation.overlay {
+            if self.progress == 0.0 {
+                let elapsed = now.saturating_duration_since(self.started);
+                match overlay.poll_start(self.animation.duration, elapsed, interval) {
+                    Playback::Pending => return,
+                    Playback::Live => self.animation.overlay = None,
+                    Playback::Started => {}
+                }
+            } else if !overlay.running() {
+                self.animation.overlay = None;
+            }
+        }
         // The clock starts one frame before the first frame, not when the move was asked for:
         // the first tick can come a frame or more later, and the first frame would then skip
         // the start of the curve and jump.
@@ -1751,20 +1879,18 @@ impl ActiveAnimation {
             .clamp(0.0, 1.0)
         };
         let t = t.max(self.progress);
-        if let Some(overlay) = &self.animation.overlay {
-            let active = if self.progress == 0.0 {
-                t < 1.0 && overlay.start(self.animation.duration.saturating_sub(interval))
-            } else {
-                overlay.running()
-            };
-            if !active {
-                self.animation.overlay = None;
-            }
-        }
-        let budget =
-            (self.animation.adaptive_resize && self.alternate && t < 1.0).then_some(interval);
-        self.animation.stage_with_budget(t, frames, budget);
-        self.alternate = !self.alternate;
+        let pacing = if !self.animation.adaptive_resize
+            || self.animation.interval.is_some()
+            || t >= 1.0
+            || self.animation.overlay.is_some()
+        {
+            None
+        } else if let Some(clock) = &mut self.shared_resize {
+            (!clock.due(&self.animation.windows, now, interval)).then_some(ResizeTick::Hold)
+        } else {
+            Some(ResizeTick::PerApp { target: now, period: interval })
+        };
+        self.animation.stage_with_budget(t, frames, pacing);
         self.progress = t;
     }
 
@@ -1797,6 +1923,7 @@ impl Animation {
     ) {
         self.windows.push(PresentedWindow {
             velocity: Velocity::default(),
+            last_paced_resize: None,
             handle: handle.clone(),
             wid,
             wsid: None,
@@ -1837,10 +1964,10 @@ impl Animation {
         self.stage_with_budget(t, frames, None);
     }
 
-    fn stage_with_budget(&mut self, t: f64, frames: &mut FrameBatch, skip_slow: Option<Duration>) {
+    fn stage_with_budget(&mut self, t: f64, frames: &mut FrameBatch, pacing: Option<ResizeTick>) {
         let duration = self.duration.as_secs_f64();
         let spring = (self.easing == AnimationEasing::Spring && duration > 0.0)
-            .then(|| (SPRING_SETTLE / duration, t * duration));
+            .then(|| SpringSample::new(SPRING_SETTLE / duration, t * duration));
         let sample = Sample::Transition {
             progress: t,
             eased: if spring.is_some() {
@@ -1849,7 +1976,7 @@ impl Animation {
                 ease(self.easing, t)
             },
             scale: self.scale,
-            skip_slow,
+            pacing,
             spring,
         };
         if t < 1.0 && self.overlay.is_some() {
@@ -2236,6 +2363,204 @@ mod tests {
                     matches!(slow_frames.as_slice(),[Observed::Frame { frame,.. }] if frame.size.width == 400.)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sustained_resize_cost_never_throttles_same_app_translation() {
+        let (handle, mut rx) = AppThreadHandle::channel();
+        for _ in 0..3 {
+            handle.record_test_resize(Duration::from_millis(21));
+        }
+        let mut a = Animation::new(0., 0.040, AnimationEasing::Linear);
+        a.adaptive_resize = true;
+        let resize = WindowId::new(1, 1);
+        let moved = WindowId::new(1, 2);
+        for (wid, target) in [
+            (resize, rect(0., 0., 500., 200.)),
+            (moved, rect(200., 0., 100., 200.)),
+        ] {
+            a.add_window(
+                &handle,
+                wid,
+                rect(0., 0., 100., 200.),
+                target,
+                TransactionId::default(),
+            );
+        }
+        let mut active = ActiveAnimation::start(a).unwrap();
+        let start = active.started;
+        let mut batch = FrameBatch::default();
+        collect_requests(&mut rx);
+        let mut resizes = Vec::new();
+        for n in 1..=10 {
+            let period = Duration::from_millis(4);
+            active.send_frame(start + period * n, period, &mut batch);
+            batch.flush();
+            let frames = collect_requests(&mut rx);
+            assert!(
+                frames.iter().any(|f| matches!(f, Observed::Frame { wid, .. } if *wid == moved)),
+                "missing move at {n}"
+            );
+            if frames
+                .iter()
+                .any(|f| matches!(f, Observed::Frame { wid, .. } if *wid == resize))
+            {
+                resizes.push(n);
+            }
+        }
+        assert_eq!(resizes, [1, 5, 9, 10]);
+    }
+
+    #[test]
+    fn adaptive_reshape_shares_a_steady_cadence_across_apps_and_lands_on_time() {
+        let (slow, mut left) = AppThreadHandle::channel();
+        let (fast, mut right) = AppThreadHandle::channel();
+        let mut a = Animation::new(0., 0.048, AnimationEasing::Linear);
+        a.adaptive_resize = true;
+        for _ in 0..3 {
+            slow.record_test_resize(Duration::from_millis(10));
+            fast.record_test_resize(Duration::from_millis(1));
+        }
+        let first = rect(0., 0., 700., 300.);
+        let last = rect(0., 0., 300., 700.);
+        let other = rect(310., 0., 690., 700.);
+        a.add_window(&slow, WindowId::new(1, 1), first, last, TransactionId::default());
+        a.add_window(
+            &fast,
+            WindowId::new(2, 1),
+            rect(710., 0., 290., 300.),
+            other,
+            TransactionId::default(),
+        );
+        let mut active = ActiveAnimation::start(a).unwrap();
+        let start = active.started;
+        let mut batch = FrameBatch::default();
+        collect_requests(&mut left);
+        collect_requests(&mut right);
+        let mut sent = Vec::new();
+        for n in 1..=12 {
+            let period = Duration::from_millis(4);
+            let jitter = if n % 2 == 1 {
+                Duration::ZERO
+            } else {
+                Duration::from_micros(120)
+            };
+            if n == 5 {
+                slow.record_test_resize(Duration::from_millis(1));
+            }
+            let now = start + period * n + jitter;
+            active.send_frame(now, period, &mut batch);
+            batch.flush();
+            let a = collect_requests(&mut left);
+            let b = collect_requests(&mut right);
+            assert_eq!(a.len(), b.len(), "split advanced on only one side at tick {n}");
+            if let ([Observed::Frame { frame: x, .. }], [Observed::Frame { frame: y, .. }]) =
+                (a.as_slice(), b.as_slice())
+            {
+                assert!((y.origin.x - x.max().x - 10.).abs() <= 1.);
+                sent.push(n);
+                if n == 12 {
+                    assert_eq!((*x, *y), (last, other));
+                }
+            }
+        }
+        assert_eq!(sent, [1, 4, 7, 10, 12]);
+    }
+
+    #[test]
+    fn shared_split_tracks_display_changes_and_skips_missed_ticks() {
+        let (handle, _rx) = AppThreadHandle::channel();
+        for _ in 0..3 {
+            handle.record_test_resize(Duration::from_millis(18));
+        }
+        let mut a = Animation::new(0., 0.22, AnimationEasing::Spring);
+        a.add_window(
+            &handle,
+            WindowId::new(1, 1),
+            rect(0., 0., 400., 500.),
+            rect(0., 0., 700., 500.),
+            TransactionId::default(),
+        );
+        a.add_window(
+            &handle,
+            WindowId::new(1, 2),
+            rect(410., 0., 600., 500.),
+            rect(710., 0., 300., 500.),
+            TransactionId::default(),
+        );
+        assert!(ResizeClock::for_transition(&a).is_none());
+        a.adaptive_resize = true;
+        let mut clock = ResizeClock::for_transition(&a).unwrap();
+        let start = Instant::now();
+        let mut sent = Vec::new();
+        for (n, hz) in [
+            (1, 240),
+            (2, 240),
+            (3, 240),
+            (4, 240),
+            (5, 240),
+            (12, 240),
+            (13, 240),
+            (15, 120),
+            (17, 120),
+            (19, 120),
+            (23, 60),
+            (27, 60),
+        ] {
+            let now = start + Duration::from_secs_f64(f64::from(n) / 240.);
+            if clock.due(&a.windows, now, Duration::from_secs_f64(1. / f64::from(hz))) {
+                sent.push(n);
+            }
+        }
+        assert_eq!(sent, [1, 5, 12, 15, 19, 23, 27]);
+        a.interval = Some(Duration::from_millis(10));
+        assert!(ResizeClock::for_transition(&a).is_none());
+    }
+
+    #[test]
+    fn shared_resize_leaves_plain_moves_on_every_tick() {
+        let (handle, mut rx) = AppThreadHandle::channel();
+        for _ in 0..3 {
+            handle.record_test_resize(Duration::from_millis(14));
+        }
+        let mut a = Animation::new(0., 0.048, AnimationEasing::Spring);
+        a.adaptive_resize = true;
+        let moving = WindowId::new(1, 2);
+        a.add_window(
+            &handle,
+            WindowId::new(1, 1),
+            rect(0., 0., 600., 300.),
+            rect(0., 0., 300., 600.),
+            TransactionId::default(),
+        );
+        a.add_window(
+            &handle,
+            moving,
+            rect(0., 0., 200., 200.),
+            rect(500., 0., 200., 200.),
+            TransactionId::default(),
+        );
+        let mut motion = ActiveAnimation::start(a).unwrap();
+        let start = motion.started;
+        collect_requests(&mut rx);
+        let mut batch = FrameBatch::default();
+        for tick in 1..=12 {
+            let interval = Duration::from_millis(4);
+            motion.send_frame(start + interval * tick, interval, &mut batch);
+            batch.flush();
+            let frames = collect_requests(&mut rx);
+            assert!(
+                frames
+                    .iter()
+                    .any(|f| matches!(f, Observed::Frame { wid, .. } if *wid == moving)),
+                "tick {tick}"
+            );
+            assert_eq!(
+                frames.len(),
+                if matches!(tick, 1 | 5 | 9 | 12) { 2 } else { 1 },
+                "tick {tick}"
+            );
         }
     }
 
@@ -2647,6 +2972,77 @@ mod tests {
         })
     }
 
+    fn mixed_transition() -> (Animation, Vec<crate::actor::Receiver<Request>>) {
+        let mut animation = Animation::new(0., 0.22, AnimationEasing::Spring);
+        animation.scale = Some(2.);
+        let mut receivers = Vec::new();
+        for pid in 1..=16 {
+            let (handle, rx) = AppThreadHandle::channel();
+            receivers.push(rx);
+            for index in 1..=4 {
+                let offset = f64::from(pid) * 20.;
+                let width = if index % 2 == 0 { 340. } else { 200. };
+                animation.add_window(
+                    &handle,
+                    WindowId::new(pid, index),
+                    rect(offset, 20., 200., 180.),
+                    rect(400. + offset, 120., width, 180.),
+                    TransactionId::default(),
+                );
+            }
+        }
+        (animation, receivers)
+    }
+
+    #[test]
+    fn mixed_transition_lands_once_per_window_and_retires() {
+        let (animation, mut receivers) = mixed_transition();
+        let mut manager = AnimationManager::new();
+        manager.handle_message(Message::Replace(animation));
+        let start = transition_state(&manager).unwrap().started;
+        for tick in 1..=56 {
+            manager.tick_at(start + Duration::from_millis(4 * tick));
+        }
+        for rx in &mut receivers {
+            let mut landed = HashSet::default();
+            for request in collect_requests(rx) {
+                if let Observed::Frame { wid, frame, .. } = request {
+                    assert_eq!(frame.origin.x, 400. + f64::from(wid.pid) * 20.);
+                    assert_eq!(frame.origin.y, 120.);
+                    assert!(landed.insert(wid), "duplicate landing for {wid:?}");
+                }
+            }
+            assert_eq!(landed.len(), 4);
+        }
+        manager.retire();
+        assert!(manager.frames.0.is_empty());
+        assert!(manager.motions.is_empty());
+    }
+
+    #[test]
+    #[ignore = "headless presenter benchmark, run with --profile release-fast --ignored --nocapture"]
+    fn benchmark_mixed_transition() {
+        let (mut animation, _receivers) = mixed_transition();
+        let mut batch = FrameBatch::default();
+        for round in 0..6 {
+            let start = Instant::now();
+            for _ in 0..500 {
+                for tick in 1..=53 {
+                    animation.stage_frame(f64::from(tick) / 53., &mut batch);
+                    for (_, frames) in batch.0.values_mut() {
+                        std::hint::black_box(&*frames);
+                        frames.clear();
+                    }
+                }
+            }
+            eprintln!(
+                "round {round} ns per tick {}",
+                start.elapsed().as_nanos() / 26500
+            );
+            assert!(animation.windows.iter().all(|w| w.frame == w.to));
+        }
+    }
+
     #[test]
     fn cancelling_the_last_motion_releases_the_batch_without_another_tick() {
         let (handle, _requests) = AppThreadHandle::channel();
@@ -2680,7 +3076,7 @@ mod tests {
         let mut batch = FrameBatch::default();
         let sample =
             || std::iter::once((wid, frame, true, Default::default(), FrameSource::Viewport));
-        batch.extend(&old, wid.pid, sample());
+        batch.pending(&old, wid.pid).unwrap().extend(sample());
         batch.flush();
         collect_requests(&mut requests);
         sender.send(crate::actor::spaces::Event::SystemWillSleep);
@@ -2689,9 +3085,9 @@ mod tests {
         assert!(std::future::Future::poll(running.as_mut(), &mut context).is_pending());
         handle.set_topology_authority(&guard, guard.invalidated_revision());
         assert!(old.same_actor(&handle));
-        batch.extend(&handle, wid.pid, sample());
+        batch.pending(&handle, wid.pid).unwrap().extend(sample());
         // A late old motion must not replace or contaminate the new batch.
-        batch.extend(&old, wid.pid, sample());
+        assert!(batch.pending(&old, wid.pid).is_none());
         batch.flush();
         let frames = collect_requests(&mut requests);
         assert!(
@@ -2974,6 +3370,7 @@ mod tests {
                             control.frame(wid, native.iter().find(|(id, _)| *id == wid).unwrap().1);
                         PresentedWindow {
                             velocity: Velocity::default(),
+                            last_paced_resize: None,
                             handle: handle.clone(),
                             wid,
                             wsid: None,
@@ -3199,6 +3596,7 @@ mod tests {
             movement: None,
             windows: vec![PresentedWindow {
                 velocity: Velocity::default(),
+                last_paced_resize: None,
                 handle: handle.clone(),
                 wid,
                 wsid: Some(wsid),
@@ -3312,6 +3710,7 @@ mod tests {
             base_frame.origin.x += 0.5;
             c.windows.push(PresentedWindow {
                 velocity: Velocity::default(),
+                last_paced_resize: None,
                 handle,
                 wid,
                 wsid: None,

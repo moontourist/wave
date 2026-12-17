@@ -47,10 +47,16 @@ Under `[settings.ui.borders]`, set `active_color` and `inactive_color` to `"syst
 
 Run `wave-cli query metrics` to inspect `interactive_frames` by application. Each entry reports how many window updates Wave published, coalesced while queued, and consumed in the app actor. The position and size statistics include call and failure counts plus median and p95 latency in microseconds over the last 128 interactive calls of each kind. The `resize_batches` statistics total all interactive position and size calls in each app batch containing a resize. These measure Accessibility work. Actual display timing also depends on the app and WindowServer.
 
-Two optional settings under `[settings]` work with automatic refresh. Both default to `false`.
+The `focus` section reports queue waits and activation waits separately. A queue wait covers the time until a focus request gets its turn. An activation wait starts after Wave asks macOS to bring the app forward. Cancelled waits count as failures and are included in the timing history. These process-wide measurements exclude the last main-window check.
 
-- `adaptive_resize = true` skips alternate intermediate samples for a resizing app after three consecutive resize batches exceed the display interval. A batch that fits restores full cadence. The first and last frames are always sent.
-- `composited_resize = true` experiments with Core Animation snapshots when two adjacent tiles resize along a shared split. Window contents freeze briefly. Wave uses live motion if Screen Recording is unavailable, the pictures miss the first frame, or the layout is ineligible. Retargeting or grabbing either window ends the overlay. Ordinary movement, swaps and workspace switches keep their existing paths.
+Two optional settings under `[settings]` work with automatic refresh. Both default to `false`. Try one at a time and set it back to `false` to restore ordinary live resizing.
+
+- `adaptive_resize = true` reduces intermediate resize updates when the last three resize batches for an app each took longer than a refresh. Wave uses the fastest of those three times, capped at four refresh intervals or 33 ms, whichever is shorter. During a wide-to-tall reshape, its reverse, or an eligible two-tile split, all resizing tiles in the transition share a fixed number of display ticks between updates. Wave limits that spacing to about 17 ms on fast displays and recalculates it on a substantial refresh-rate change. Other resizes recover full cadence independently as soon as a batch fits. The first and last samples remain eligible. Position-only moves keep their normal cadence even in the same app. Apps may still apply position and size separately.
+- `composited_resize = true` experiments with Core Animation snapshots of adjacent tiles sharing a moving split. Window contents freeze briefly. On fast displays, moves of at least 100 ms may defer their start while the next display target fits within 13 ms of scheduling. This can add initial latency. Missing Screen Recording permission, late images or ineligible layouts select live motion. Retargeting or grabbing a tile ends the overlay. Ordinary movement, swaps and workspace switches stay live.
+
+Compare `composited_resize` in `wave-cli query metrics` before and after moving a split. The `eligible` counter counts matching pairs, `deferred_ticks` counts skipped startup ticks and `presented` counts overlays submitted to Core Animation. A setup timeout increments `missed_deadline`. The worker checks for cancellation between setup steps, so `cancelled_during_setup` can overlap with missed deadlines. Other counters cover a busy worker, missing permission, window changes, capture errors and setup failures.
+
+See the [0.3 release plan and validation results](WAVE-0.3.md) for benchmark scope and remaining desktop checks.
 
 ## How it's built
 Rust, using macOS's private SkyLight APIs for speed and Core Animation for the overlays.

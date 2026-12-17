@@ -21,7 +21,7 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 rm -rf $app
 mkdir -p $app/Contents/MacOS $app/Contents/Resources
 cp $build/wave $build/wave-cli $app/Contents/MacOS/
-sed "s/@VERSION@/$version/g" assets/Info.plist > $app/Contents/Info.plist
+sed "s/@VERSION@/${version%%-*}/g" assets/Info.plist > $app/Contents/Info.plist
 
 # iconutil wants every size from 16 to 512 points, at 1x and 2x.
 iconset=$(mktemp -d)/wave.iconset

@@ -21,7 +21,8 @@ animation_duration = 0.22
 animation_fps = 0.0
 animation_easing = "spring"
 #window_open_close_animation = false
-# On auto refresh, halve the sampling rate for apps with consistently slow AX resizes.
+# On auto refresh, pace slow resizes by recent per-app costs. Moves keep full cadence.
+# Reshapes and eligible two-tile splits keep resizing windows on the same ticks.
 #adaptive_resize = false
 # Experimental two-tile split snapshots on auto refresh. Requires Screen Recording.
 #composited_resize = false

@@ -24,7 +24,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=crates");
     let version = std::env::var("CARGO_PKG_VERSION")?;
 
-    let plist = std::fs::read_to_string("assets/Info.plist")?.replace("@VERSION@", &version);
+    // Keep the bundle version numeric while the CLI retains the prerelease suffix.
+    let bundle_version = version.split_once('-').map_or(version.as_str(), |(number, _)| number);
+    let plist = std::fs::read_to_string("assets/Info.plist")?.replace("@VERSION@", bundle_version);
     let out_dir = std::env::var_os("OUT_DIR").ok_or("cargo did not set OUT_DIR")?;
     std::fs::write(std::path::Path::new(&out_dir).join("Info.plist"), plist)?;
 

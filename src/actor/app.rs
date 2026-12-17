@@ -17,7 +17,7 @@ use objc2_application_services::AXError;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use serde::{Deserialize, Serialize};
 use tokio::select;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, debug, info, instrument, trace, warn};
 
@@ -34,7 +34,7 @@ use crate::sys::axuielement::{AX_STANDARD_WINDOW_SUBROLE, AXUIElement, Error as 
 use crate::sys::enhanced_ui::EnhancedUi;
 use crate::sys::event;
 use crate::sys::executor::Executor;
-use crate::sys::geometry::SameAs;
+use crate::sys::geometry::{CGRectExt, SameAs};
 use crate::sys::observer::Observer;
 use crate::sys::process::ProcessInfo;
 use crate::sys::timer::Timer;
@@ -326,12 +326,27 @@ pub struct AppThreadHandle {
 /// presenter retain their revision even after the reactor accepts a new one.
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)]
-pub struct FrameAuthority(
-    Option<(crate::actor::spaces::TopologyGuard, u64)>,
-    Option<ScrollingDisplayBounds>,
-);
+pub struct FrameAuthority(Option<(crate::actor::spaces::TopologyGuard, u64)>, FrameBounds);
+
+// Carry the display from the presenter rather than asking WindowServer on each AX write.
+// A tiled transition and a constrained scrolling viewport never share a placement policy.
+#[derive(Clone, Copy, Debug, Default)]
+enum FrameBounds {
+    #[default]
+    Unspecified,
+    Tiled(CGRect),
+    Scrolling(ScrollingDisplayBounds),
+}
 
 impl FrameAuthority {
+    fn scrolling_bounds(&self) -> Option<ScrollingDisplayBounds> {
+        if let FrameBounds::Scrolling(bounds) = self.1 {
+            Some(bounds)
+        } else {
+            None
+        }
+    }
+
     fn is_older_than(&self, other: &Self) -> bool {
         self.0.as_ref().map(|(_, revision)| *revision)
             < other.0.as_ref().map(|(_, revision)| *revision)
@@ -354,13 +369,13 @@ pub(crate) enum FrameSource {
 
 // Keep storage bounded per app. Sort copies only when a metrics query arrives.
 #[derive(Default, Clone)]
-struct SetterTimings {
+struct TimingHistory {
     calls: u64,
     failures: u64,
     recent: VecDeque<u32>,
 }
 
-impl SetterTimings {
+impl TimingHistory {
     fn record(&mut self, elapsed: Duration, failed: bool) {
         self.calls += 1;
         self.failures += u64::from(failed);
@@ -385,9 +400,9 @@ impl SetterTimings {
 struct FrameMetrics {
     replaced: u64,
     consumed: u64,
-    position: SetterTimings,
-    size: SetterTimings,
-    resize_batches: SetterTimings,
+    position: TimingHistory,
+    size: TimingHistory,
+    resize_batches: TimingHistory,
 }
 
 enum Setter {
@@ -603,11 +618,18 @@ impl AppThreadHandle {
         batch.publish(&self.interactive_frames);
     }
 
-    pub(crate) fn slow_resizes(&self, budget: Duration) -> bool {
+    /// The quickest of three batches ignores isolated stalls and responds to recovery
+    /// immediately. Limit spacing so even an unresponsive app gets fresh targets.
+    pub(crate) fn resize_spacing(&self, period: Duration) -> Option<Duration> {
         let pending = self.interactive_frames.0.lock();
         let recent = &pending.metrics.resize_batches.recent;
-        recent.len() >= 3
-            && recent.iter().rev().take(3).all(|&us| u128::from(us) > budget.as_micros())
+        if recent.len() < 3 {
+            return None;
+        }
+        let micros = *recent.iter().rev().take(3).min()?;
+        let cost = Duration::from_micros(u64::from(micros));
+        let limit = period.saturating_mul(4).min(Duration::from_millis(33));
+        (cost > period).then_some(cost.min(limit))
     }
 
     pub(crate) fn can_write_frames(&self) -> bool { self.frame_authority.is_current() }
@@ -621,16 +643,25 @@ impl AppThreadHandle {
         guard: &crate::actor::spaces::TopologyGuard,
         revision: u64,
     ) {
-        self.frame_authority = FrameAuthority(Some((guard.clone(), revision)), None);
+        self.frame_authority =
+            FrameAuthority(Some((guard.clone(), revision)), FrameBounds::Unspecified);
     }
 
     pub(crate) fn with_scrolling_bounds(&self, bounds: Option<ScrollingDisplayBounds>) -> Self {
         let mut handle = self.clone();
-        handle.frame_authority.1 = bounds;
+        handle.frame_authority.1 = bounds.map_or(FrameBounds::Unspecified, FrameBounds::Scrolling);
         handle
     }
 
-    pub(crate) fn constrains_scrolling(&self) -> bool { self.frame_authority.1.is_some() }
+    pub(crate) fn with_tile_screen(&self, screen: CGRect) -> Self {
+        let mut handle = self.clone();
+        handle.frame_authority.1 = FrameBounds::Tiled(screen);
+        handle
+    }
+
+    pub(crate) fn constrains_scrolling(&self) -> bool {
+        self.frame_authority.scrolling_bounds().is_some()
+    }
 
     pub fn send(&self, req: Request) -> anyhow::Result<()> {
         let mut req = req;
@@ -938,6 +969,7 @@ struct AppWindowState {
 /// The AX geometry operations used to place a window.
 trait FrameTarget {
     fn scrolling_bounds(&self) -> Option<ScrollingDisplayBounds> { None }
+    fn tile_screen(&self) -> Option<CGRect> { None }
     fn frame(&self) -> Result<CGRect, AxError>;
     fn set_position(&self, origin: CGPoint) -> Result<(), AxError>;
     fn set_size(&self, size: CGSize) -> Result<(), AxError>;
@@ -994,7 +1026,17 @@ struct AuthorizedFrameTarget<'a, T> {
 }
 
 impl<T: FrameTarget> FrameTarget for AuthorizedFrameTarget<'_, T> {
-    fn scrolling_bounds(&self) -> Option<ScrollingDisplayBounds> { self.authority.1 }
+    fn scrolling_bounds(&self) -> Option<ScrollingDisplayBounds> {
+        self.authority.scrolling_bounds()
+    }
+
+    fn tile_screen(&self) -> Option<CGRect> {
+        if let FrameBounds::Tiled(screen) = self.authority.1 {
+            Some(screen)
+        } else {
+            None
+        }
+    }
 
     fn frame(&self) -> Result<CGRect, AxError> { self.target.frame() }
 
@@ -1051,9 +1093,8 @@ fn write_frame(
     mut writes: FrameWrites,
 ) -> Result<FrameWrites, AxError> {
     // Moving before growing avoids clamping at a screen edge; shrinking first
-    // avoids it in the opposite direction. A frame that grows on one axis and
-    // shrinks on the other needs both: still oversized on arrival, the window
-    // is clamped against the destination's edge and keeps that origin (#598).
+    // avoids it in the opposite direction. For a mixed resize, choose the order
+    // that also keeps the intermediate rectangle on this display.
     let grows = target.size.width > current.size.width + 0.5
         || target.size.height > current.size.height + 0.5;
     let shrinks = target.size.width < current.size.width - 0.5
@@ -1074,20 +1115,43 @@ fn write_frame(
         target.origin = origin;
         writes.position = false;
     }
+    let mut move_first = grows;
     if writes.position && writes.size && grows && shrinks {
-        let shrunk = CGSize::new(
-            target.size.width.min(current.size.width),
-            target.size.height.min(current.size.height),
-        );
-        failed.size = failed_with(elem.set_size(shrunk));
+        let screen = elem
+            .tile_screen()
+            .filter(|screen| screen.contains_rect(current) && screen.contains_rect(target));
+        if screen.is_some_and(|s| s.contains_rect(CGRect::new(current.origin, target.size))) {
+            // Position last also corrects apps which shift their origin on resize.
+            move_first = false;
+        } else if !screen.is_some_and(|s| s.contains_rect(CGRect::new(target.origin, current.size)))
+        {
+            // Both sizes fit at the upper-left corner of their union when both
+            // endpoints are on this display. Move the growing axis first so the
+            // app only has to reflow its contents once.
+            let shared = CGPoint::new(
+                current.origin.x.min(target.origin.x),
+                current.origin.y.min(target.origin.y),
+            );
+            if screen.is_some() && !failed_with(elem.set_position(shared)) {
+                move_first = false;
+            } else {
+                // A rejected move or a display crossing needs the smaller extent
+                // before positioning to avoid a clamped origin.
+                let shrunk = CGSize::new(
+                    target.size.width.min(current.size.width),
+                    target.size.height.min(current.size.height),
+                );
+                failed.size = failed_with(elem.set_size(shrunk));
+            }
+        }
     }
-    if writes.position && grows {
+    if writes.position && move_first {
         failed.position = failed_with(elem.set_position(target.origin));
     }
     if writes.size {
         failed.size |= failed_with(elem.set_size(target.size));
     }
-    if writes.position && !grows {
+    if writes.position && !move_first {
         failed.position = failed_with(elem.set_position(target.origin));
     }
     if unresponsive {
@@ -1498,7 +1562,7 @@ impl State {
         } = pending;
         let _guard = span.enter();
         let window = self.window_mut(wid)?;
-        let needs_resize = authority.1.is_none()
+        let needs_resize = authority.scrolling_bounds().is_none()
             && !window.animation_eui_held
             && interactive_resize(window.last_known_frame, frame, set_size, source);
         if needs_resize {
@@ -2120,6 +2184,37 @@ enum RaiseError {
     AXError(AxError),
 }
 
+#[derive(Clone, Default)]
+struct FocusTimings {
+    queue_wait: TimingHistory,
+    activation: TimingHistory,
+}
+
+static FOCUS_TIMINGS: LazyLock<parking_lot::Mutex<FocusTimings>> =
+    LazyLock::new(|| parking_lot::Mutex::new(FocusTimings::default()));
+
+/// Summarize focus latency outside the recording lock.
+pub(super) fn focus_metrics() -> serde_json::Value {
+    let timings = FOCUS_TIMINGS.lock().clone();
+    serde_json::json!({
+        "queue_wait": timings.queue_wait.summary(),
+        "activation": timings.activation.summary(),
+    })
+}
+
+/// Only one make-key sequence can own the keyboard. Yield while waiting so the
+/// app actor can process frame writes and activation notifications.
+async fn acquire_focus<'queue>(
+    slots: &'queue Semaphore,
+    token: &CancellationToken,
+) -> Result<SemaphorePermit<'queue>, RaiseError> {
+    select! {
+        biased;
+        () = token.cancelled() => Err(RaiseError::RaiseCancelled),
+        permit = slots.acquire() => permit.map_err(|_| RaiseError::RaiseCancelled),
+    }
+}
+
 impl From<AxError> for RaiseError {
     fn from(value: AxError) -> Self { Self::AXError(value) }
 }
@@ -2152,86 +2247,94 @@ impl State {
 
         check_cancel()?;
 
-        static MUTEX: LazyLock<parking_lot::Mutex<()>> =
-            LazyLock::new(|| parking_lot::Mutex::new(()));
-        let mut mutex_guard = Some(MUTEX.lock());
+        static FOCUS: Semaphore = Semaphore::const_new(1);
+        let queued = Instant::now();
+        let admission = acquire_focus(&FOCUS, token).await;
+        FOCUS_TIMINGS.lock().queue_wait.record(queued.elapsed(), admission.is_err());
+        let mut turn = Some(admission?);
         check_cancel()?;
-        let mut this = this_ref.borrow_mut();
+        let activation = {
+            let mut this = this_ref.borrow_mut();
 
-        let is_frontmost = trace("is_frontmost", &this.app, || this.app.frontmost())?;
+            let is_frontmost = trace("is_frontmost", &this.app, || this.app.frontmost())?;
 
-        // Focus-follows-mouse can enqueue a final hover transition while the
-        // pointer is moving off a window (for example, into the menu bar).
-        // Reissuing make-key/raise for the window that is already focused is
-        // not only redundant: it can visibly pulse focus and pull it back from
-        // transient system UI. Complete the request without touching focus.
-        //
-        // Only elide a single-window request. Multi-window batches still need
-        // their raises to establish the requested stacking order.
-        if is_frontmost && this.main_window == Some(first) && wids.len() == 1 {
-            trace!(?first, "Skipping raise for already focused window");
-            this.send_event(Event::RaiseCompleted { window_id: first, sequence_id });
-            return Ok(());
-        }
+            // Focus-follows-mouse can enqueue a final hover transition while the
+            // pointer is moving off a window (for example, into the menu bar).
+            // Reissuing make-key/raise for the window that is already focused is
+            // not only redundant: it can visibly pulse focus and pull it back from
+            // transient system UI. Complete the request without touching focus.
+            //
+            // Only elide a single-window request. Multi-window batches still need
+            // their raises to establish the requested stacking order.
+            if is_frontmost && this.main_window == Some(first) && wids.len() == 1 {
+                trace!(?first, "Skipping raise for already focused window");
+                this.send_event(Event::RaiseCompleted { window_id: first, sequence_id });
+                return Ok(());
+            }
 
-        let window_server_id = match WindowServerId::try_from(&this.window(first)?.elem) {
-            Ok(wsid) => Some(wsid),
-            Err(AxError::NotFound) => {
-                debug!(
-                    ?first,
-                    "Skipping make-key request because window has no server id yet"
+            let window_server_id = match WindowServerId::try_from(&this.window(first)?.elem) {
+                Ok(wsid) => Some(wsid),
+                Err(AxError::NotFound) => {
+                    debug!(
+                        ?first,
+                        "Skipping make-key request because window has no server id yet"
+                    );
+                    None
+                }
+                Err(err) => return Err(err.into()),
+            };
+            check_cancel()?;
+            // Select the target main window before activating the process. Otherwise
+            // apps with windows on several workspaces can restore their previous
+            // main window during activation, even though make-key targets `first`.
+            // AXMain is not writable in every app; retain the make-key/raise fallback.
+            if let Err(err) = this.window(first)?.elem.set_bool_attribute("AXMain", true) {
+                debug!(?first, ?err, "Failed to select main window before activation");
+            }
+            let make_key_result =
+                window_server_id.map(|wsid| window_server::make_key_window(this.pid, wsid));
+            if let Some(Err(err)) = &make_key_result {
+                warn!(?this.pid, ?err, "Failed to activate app");
+            }
+
+            let waits_for_activation =
+                !is_frontmost && make_key_result.as_ref().is_some_and(Result::is_ok) && is_standard;
+            if waits_for_activation {
+                // Keep the WindowServer make-key request and AX raise adjacent, matching
+                // yabai's focus ordering. If we wait for process activation first, macOS
+                // can temporarily make the application's previous key window authoritative.
+                // For apps with windows on multiple displays that produces a spurious
+                // active-display hop before the requested window is finally raised.
+                //
+                // This deliberately starts the focus operation before the cancellable
+                // activation wait. Cancellation can stop follow-up batch raises, but it
+                // must not leave process activation detached from its target window.
+                let window = this.window(first)?;
+                check_cancel()?;
+                trace("raise before activation wait", &window.elem, || {
+                    window.elem.raise()
+                })?;
+
+                let activation_quiet = if wids.len() == 1 { quiet } else { Quiet::Yes };
+                let quiet_window = (activation_quiet == Quiet::Yes).then_some(first);
+                Some(this.begin_activation(activation_quiet, quiet_window))
+            } else {
+                trace!(
+                    ?is_frontmost,
+                    ?make_key_result,
+                    ?is_standard,
+                    "Skipping activation wait"
                 );
                 None
             }
-            Err(err) => return Err(err.into()),
         };
-        check_cancel()?;
-        // Select the target main window before activating the process. Otherwise
-        // apps with windows on several workspaces can restore their previous
-        // main window during activation, even though make-key targets `first`.
-        // AXMain is not writable in every app; retain the make-key/raise fallback.
-        if let Err(err) = this.window(first)?.elem.set_bool_attribute("AXMain", true) {
-            debug!(?first, ?err, "Failed to select main window before activation");
+        if let Some((app, rx)) = activation {
+            let started = Instant::now();
+            let result = Self::wait_for_activation(app, rx, token).await;
+            FOCUS_TIMINGS.lock().activation.record(started.elapsed(), result.is_err());
+            result?;
         }
-        let make_key_result =
-            window_server_id.map(|wsid| window_server::make_key_window(this.pid, wsid));
-        if let Some(Err(err)) = &make_key_result {
-            warn!(?this.pid, ?err, "Failed to activate app");
-        }
-
-        let waits_for_activation =
-            !is_frontmost && make_key_result.as_ref().is_some_and(Result::is_ok) && is_standard;
-        if waits_for_activation {
-            // Keep the WindowServer make-key request and AX raise adjacent, matching
-            // yabai's focus ordering. If we wait for process activation first, macOS
-            // can temporarily make the application's previous key window authoritative.
-            // For apps with windows on multiple displays that produces a spurious
-            // active-display hop before the requested window is finally raised.
-            //
-            // This deliberately starts the focus operation before the cancellable
-            // activation wait. Cancellation can stop follow-up batch raises, but it
-            // must not leave process activation detached from its target window.
-            let window = this.window(first)?;
-            check_cancel()?;
-            trace("raise before activation wait", &window.elem, || {
-                window.elem.raise()
-            })?;
-
-            if wids.len() == 1 {
-                // `quiet` only applies if the first window is also the last.
-                let quiet_window_change = (quiet == Quiet::Yes).then_some(first);
-                Self::wait_for_activation(this, quiet, quiet_window_change, &token).await?;
-            } else {
-                // Windows before the last are always quiet.
-                Self::wait_for_activation(this, Quiet::Yes, Some(first), &token).await?;
-            }
-            this = this_ref.borrow_mut();
-        } else {
-            trace!(
-                "Not awaiting activation event. is_frontmost={is_frontmost:?} \
-                make_key_result={make_key_result:?} is_standard={is_standard:?}"
-            )
-        }
+        let mut this = this_ref.borrow_mut();
 
         for (i, &wid) in wids.iter().enumerate() {
             check_cancel()?;
@@ -2251,7 +2354,7 @@ impl State {
 
             let is_last = i + 1 == wids.len();
             let quiet_if = if is_last {
-                mutex_guard.take();
+                turn.take();
                 (quiet == Quiet::Yes).then_some(wid)
             } else {
                 None
@@ -2395,21 +2498,25 @@ impl State {
         self.send_event(Event::ApplicationActivated(self.pid, quiet));
     }
 
-    async fn wait_for_activation(
-        mut this: std::cell::RefMut<'_, Self>,
-        quiet_activation: Quiet,
-        quiet_window_change: Option<WindowId>,
-        token: &CancellationToken,
-    ) -> Result<(), RaiseError> {
-        let app = this.app.clone();
+    fn begin_activation(
+        &mut self,
+        quiet: Quiet,
+        window: Option<WindowId>,
+    ) -> (AXUIElement, oneshot::Receiver<()>) {
         let (tx, rx) = oneshot::channel();
         if let Some((_, _, _, prev_tx)) =
-            this.last_activated
-                .replace((Instant::now(), quiet_activation, quiet_window_change, tx))
+            self.last_activated.replace((Instant::now(), quiet, window, tx))
         {
             let _ = prev_tx.send(());
         }
-        drop(this);
+        (self.app.clone(), rx)
+    }
+
+    async fn wait_for_activation(
+        app: AXUIElement,
+        rx: oneshot::Receiver<()>,
+        token: &CancellationToken,
+    ) -> Result<(), RaiseError> {
         trace!("Awaiting activation");
         tokio::pin!(rx);
         loop {
@@ -3238,7 +3345,7 @@ mod frame_tests {
         let budget = Duration::from_micros(4167);
         let mut batch = BatchMeasurements::default();
         for _ in 0..3 {
-            assert!(!handle.slow_resizes(budget));
+            assert!(handle.resize_spacing(budget).is_none());
             batch.consumed = 2;
             batch.calls.get_mut().extend([
                 (Setter::Size, Duration::from_millis(2), false),
@@ -3247,7 +3354,7 @@ mod frame_tests {
             ]);
             batch.publish(&handle.interactive_frames);
         }
-        assert!(handle.slow_resizes(budget));
+        assert!(handle.resize_spacing(budget).is_some());
         let pending = handle.interactive_frames.0.lock();
         assert_eq!(pending.metrics.consumed, 6);
         assert_eq!(pending.metrics.size.calls, 6);
@@ -3255,7 +3362,25 @@ mod frame_tests {
         assert_eq!(pending.metrics.resize_batches.recent.back(), Some(&4500));
         drop(pending);
         handle.record_test_resize(Duration::from_millis(2));
-        assert!(!handle.slow_resizes(budget));
+        assert!(handle.resize_spacing(budget).is_none());
+    }
+
+    #[test]
+    fn resize_spacing_tracks_display_changes_and_bounds_stalls() {
+        let (handle, _rx) = AppThreadHandle::channel();
+        let ms = Duration::from_millis;
+        for elapsed in [40, 12, 60] {
+            handle.record_test_resize(ms(elapsed));
+        }
+        assert_eq!(handle.resize_spacing(ms(4)), Some(ms(12)));
+        assert_eq!(handle.resize_spacing(ms(16)), None);
+        for _ in 0..3 {
+            handle.record_test_resize(ms(80));
+        }
+        assert_eq!(handle.resize_spacing(ms(4)), Some(ms(16)));
+        assert_eq!(handle.resize_spacing(ms(16)), Some(ms(33)));
+        handle.record_test_resize(ms(1));
+        assert_eq!(handle.resize_spacing(ms(4)), None);
     }
 
     #[test]
@@ -3279,9 +3404,9 @@ mod frame_tests {
         assert_eq!(stats["size"]["p50_us"], 192);
         assert_eq!(stats["size"]["p95_us"], 250);
         assert!(stats["position"]["p95_us"].is_null());
-        assert!(handle.slow_resizes(Duration::from_micros(250)));
+        assert!(handle.resize_spacing(Duration::from_micros(250)).is_some());
         handle.record_test_resize(Duration::from_micros(10));
-        assert!(!handle.slow_resizes(Duration::from_micros(250)));
+        assert!(handle.resize_spacing(Duration::from_micros(250)).is_none());
     }
 
     #[test]
@@ -3311,7 +3436,10 @@ mod frame_tests {
                 size_step: 10.,
                 ..Default::default()
             };
-            let authority = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, &[]));
+            let authority = FrameAuthority(
+                None,
+                FrameBounds::Scrolling(ScrollingDisplayBounds::for_screen(screen, &[]).unwrap()),
+            );
             let target = AuthorizedFrameTarget {
                 target: &window,
                 authority: &authority,
@@ -3437,6 +3565,89 @@ mod frame_tests {
     }
 
     #[test]
+    fn mixed_tile_resize_uses_one_size_call_when_either_intermediate_frame_fits() {
+        let screen = rect(-1000., 50., 1000., 800.);
+        for (from, to, expected) in [
+            // Growing at the old origin would cross the right edge.
+            (rect(-400., 50., 400., 600.), rect(-800., 100., 700., 300.), [
+                "position", "size",
+            ]),
+            // Moving the old height first would cross the bottom edge.
+            (rect(-950., 50., 400., 700.), rect(-800., 500., 700., 300.), [
+                "size", "position",
+            ]),
+        ] {
+            let window = FakeWindow {
+                frame: Cell::new(from),
+                display: Some(screen),
+                ..Default::default()
+            };
+            let authority = FrameAuthority(None, FrameBounds::Tiled(screen));
+            let tile = AuthorizedFrameTarget {
+                target: &window,
+                authority: &authority,
+            };
+            let mut hint = from;
+            write_interactive_frame(&tile, &mut hint, to, true, FrameSource::Ordinary);
+            assert_eq!(*window.calls.borrow(), expected);
+            assert_eq!(window.frame.get(), to);
+            assert!(window.placements.borrow().iter().all(|frame| screen.contains_rect(*frame)));
+        }
+    }
+
+    #[test]
+    fn corner_resize_reflows_once_in_both_directions_and_stays_on_screen() {
+        let screen = rect(-1000., 40., 1000., 800.);
+        let wide = rect(-900., 440., 900., 400.);
+        let tall = rect(-400., 40., 400., 800.);
+        for (from, to) in [(wide, tall), (tall, wide)] {
+            let window = FakeWindow {
+                frame: Cell::new(from),
+                display: Some(screen),
+                ..Default::default()
+            };
+            let authority = FrameAuthority(None, FrameBounds::Tiled(screen));
+            let tile = AuthorizedFrameTarget {
+                target: &window,
+                authority: &authority,
+            };
+            let mut hint = from;
+            write_interactive_frame(&tile, &mut hint, to, true, FrameSource::Ordinary);
+            assert_eq!(tile.frame().unwrap(), to);
+            assert_eq!(
+                *window.calls.borrow(),
+                ["position", "size", "position", "frame"],
+                "{from:?} to {to:?}"
+            );
+            assert!(window.placements.borrow().iter().all(|frame| screen.contains_rect(*frame)));
+        }
+    }
+
+    #[test]
+    fn corner_resize_falls_back_to_shrinking_when_the_preliminary_move_is_rejected() {
+        let screen = rect(0., 0., 1000., 800.);
+        let from = rect(100., 400., 900., 400.);
+        let to = rect(600., 0., 400., 800.);
+        let window = FakeWindow {
+            frame: Cell::new(from),
+            rejects_position: true,
+            display: Some(screen),
+            ..Default::default()
+        };
+        let authority = FrameAuthority(None, FrameBounds::Tiled(screen));
+        let tile = AuthorizedFrameTarget {
+            target: &window,
+            authority: &authority,
+        };
+        let failed =
+            write_frame(&tile, from, to, FrameWrites::between(from, to, FrameMode::Full)).unwrap();
+        assert!(failed.position);
+        assert!(!failed.size);
+        assert_eq!(window.frame.get().size, to.size);
+        assert_eq!(*window.calls.borrow(), ["position", "size", "position", "size"]);
+    }
+
+    #[test]
     fn mixed_resize_shrinks_before_moving_onto_a_shorter_display() {
         let window = FakeWindow {
             frame: Cell::new(rect(736.0, 38.0, 729.0, 913.0)),
@@ -3495,5 +3706,52 @@ mod tests {
         assert!(is_transient_menu_role(Some("AXMenuItem")));
         assert!(!is_transient_menu_role(Some("AXWindow")));
         assert!(!is_transient_menu_role(Some("AXTextField")));
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+
+    #[test]
+    fn focus_contention_is_fifo_and_cancellable() {
+        for cancel_first in [false, true] {
+            let slots = tokio::sync::Semaphore::new(1);
+            let active = slots.try_acquire().unwrap();
+            let token = CancellationToken::new();
+            let next = CancellationToken::new();
+            let mut first = std::pin::pin!(acquire_focus(&slots, &token));
+            let mut second = std::pin::pin!(acquire_focus(&slots, &next));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(first.as_mut().poll(&mut context).is_pending());
+            assert!(second.as_mut().poll(&mut context).is_pending());
+            if cancel_first {
+                token.cancel();
+                assert!(matches!(
+                    first.as_mut().poll(&mut context),
+                    Poll::Ready(Err(RaiseError::RaiseCancelled))
+                ));
+                assert!(second.as_mut().poll(&mut context).is_pending());
+                drop(active);
+            } else {
+                drop(active);
+                assert!(second.as_mut().poll(&mut context).is_pending());
+                let Poll::Ready(Ok(granted)) = first.as_mut().poll(&mut context) else {
+                    panic!("first waiter did not receive the next turn");
+                };
+                assert!(second.as_mut().poll(&mut context).is_pending());
+                drop(granted);
+            }
+            assert!(matches!(second.as_mut().poll(&mut context), Poll::Ready(Ok(_))));
+            token.cancel();
+            let mut stale = std::pin::pin!(acquire_focus(&slots, &token));
+            assert!(matches!(
+                stale.as_mut().poll(&mut context),
+                Poll::Ready(Err(RaiseError::RaiseCancelled))
+            ));
+            assert_eq!(slots.available_permits(), 1);
+        }
     }
 }

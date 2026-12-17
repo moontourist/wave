@@ -879,6 +879,8 @@ impl Reactor {
         }).collect();
         serde_json::json!({
             "interactive_frames": frames,
+            "focus": crate::actor::app::focus_metrics(),
+            "composited_resize": &*super::pop_in::resize::METRICS,
             "windows_managed": self.state.windows.tracked_window_count(),
             "workspaces": workspaces.workspaces.len(),
             "applications": self.app_manager.apps.len(),

@@ -4,6 +4,21 @@ All notable changes to wave are listed here. The format follows [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.3.0-rc.1] - 2026-12-17
+
+### Added
+- `wave-cli query metrics` reports time waiting for a focus turn and time waiting for activation, plus deferred compositor ticks.
+- A repeatable headless benchmark exercises 64 windows across 16 apps.
+
+### Changed
+- With adaptive resizing enabled, resizing tiles share a steady cadence during wide-to-tall transitions and eligible two-tile split changes. The spring duration and position-only movement are unchanged.
+- When reshaping a wide tile into a tall one or back in a tight corner, Wave can move the window to a position that fits both sizes and resize it once. A rejected preliminary move or a display crossing keeps the shrink-first fallback. The switching curve and duration stay the same.
+- A queued focus request yields to other work in its app and can be cancelled while it waits. Wave still completes each activation and raise sequence in order unless cancelled.
+- Adaptive resizing follows recent per-app latency. Windows that only move keep their full cadence even when another window in the same app resizes slowly.
+- Spring transitions share one decay calculation across all tiles on a tick and reuse each app’s batch handle.
+- The optional split compositor can retry on fast displays within a 13 ms startup budget. Both experimental settings remain off by default.
+- Experimental split animations stop preparing captures once the presenter switches to live movement. `wave-cli query metrics` now reports compositor setup, missed deadlines and presentation counts.
+
 ## [0.2.1] - 2026-12-16
 
 ### Added

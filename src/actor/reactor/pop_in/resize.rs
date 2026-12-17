@@ -1,6 +1,7 @@
 //! Optional two-tile compositor experiment. All capture and layer work stays
 //! on the worker. The presenter never waits for it or parks a real window.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use objc2::rc::autoreleasepool;
@@ -19,8 +20,15 @@ type Tile = (WindowId, CGRect, CGRect);
 
 /// Restrict the prototype to an adjacent pair sharing a moving split. Swaps
 /// or changes to the outer footprint could expose the underlying windows.
-fn split_bounds([(_, a, x), (_, b, y)]: [Tile; 2]) -> Option<CGRect> {
-    if [a, b, x, y].iter().any(|r| r.size.width < 1. || r.size.height < 1.) {
+pub(in crate::actor::reactor) fn split_bounds([(_, a, x), (_, b, y)]: [Tile; 2]) -> Option<CGRect> {
+    if [a, b, x, y].iter().any(|r| {
+        !r.origin.x.is_finite()
+            || !r.origin.y.is_finite()
+            || !r.size.width.is_finite()
+            || !r.size.height.is_finite()
+            || r.size.width < 1.
+            || r.size.height < 1.
+    }) {
         return None;
     }
     let row = |a: CGRect, b: CGRect, x: CGRect, y: CGRect| {
@@ -52,6 +60,27 @@ fn split_bounds([(_, a, x), (_, b, y)]: [Tile; 2]) -> Option<CGRect> {
     (size.width * size.height <= 8_500_000.).then_some(CGRect::new(origin, size))
 }
 
+// Process totals. Preparation runs concurrently with the first tick, so a missed
+// deadline and a subsequent worker cancellation can refer to the same attempt.
+#[derive(Default, serde::Serialize)]
+pub(in crate::actor::reactor) struct ResizeMetrics {
+    eligible: AtomicU64,
+    busy: AtomicU64,
+    permission_denied: AtomicU64,
+    window_changed: AtomicU64,
+    capture_failed: AtomicU64,
+    setup_failed: AtomicU64,
+    deferred_ticks: AtomicU64,
+    missed_deadline: AtomicU64,
+    cancelled_during_setup: AtomicU64,
+    presented: AtomicU64,
+}
+
+pub(in crate::actor::reactor) static METRICS: LazyLock<ResizeMetrics> =
+    LazyLock::new(ResizeMetrics::default);
+
+fn count(counter: &AtomicU64) { counter.fetch_add(1, Ordering::Relaxed); }
+
 static BUSY: AtomicBool = AtomicBool::new(false);
 struct Permit;
 impl Drop for Permit {
@@ -70,6 +99,13 @@ enum Command {
     Land,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::actor::reactor) enum Playback {
+    Pending,
+    Started,
+    Live,
+}
+
 impl Resize {
     pub(in crate::actor::reactor) fn prepare(
         tiles: [Tile; 2],
@@ -79,7 +115,9 @@ impl Resize {
             return None;
         }
         let bounds = split_bounds(tiles)?;
+        count(&METRICS.eligible);
         if BUSY.swap(true, Ordering::AcqRel) {
+            count(&METRICS.busy);
             return None;
         }
         let permit = Permit;
@@ -93,13 +131,44 @@ impl Resize {
                     run(tiles, bounds, easing, notify, rx);
                 });
             })
+            .inspect_err(|_| count(&METRICS.setup_failed))
             .ok()?;
         Some(Self { ready, commands })
     }
 
-    /// Missing the first refresh selects the live path for the entire move.
-    pub(in crate::actor::reactor) fn start(&self, remaining: Duration) -> bool {
-        self.ready.try_recv().is_ok() && self.commands.try_send(Command::Start(remaining)).is_ok()
+    /// Allow setup only while the next display target still fits the startup budget.
+    /// Short animations and slow displays always start moving on their first tick.
+    pub(in crate::actor::reactor) fn poll_start(
+        &self,
+        duration: Duration,
+        elapsed: Duration,
+        period: Duration,
+    ) -> Playback {
+        if duration <= period {
+            return Playback::Live;
+        }
+        match self.ready.try_recv() {
+            Ok(()) => {
+                let command = Command::Start(duration.saturating_sub(period));
+                if self.commands.try_send(command).is_ok() {
+                    Playback::Started
+                } else {
+                    Playback::Live
+                }
+            }
+            Err(crossbeam_channel::TryRecvError::Empty)
+                if duration >= Duration::from_millis(100)
+                    && elapsed.saturating_add(period) <= Duration::from_millis(13) =>
+            {
+                count(&METRICS.deferred_ticks);
+                Playback::Pending
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                count(&METRICS.missed_deadline);
+                Playback::Live
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Playback::Live,
+        }
     }
 
     pub(in crate::actor::reactor) fn running(&self) -> bool {
@@ -112,6 +181,17 @@ impl Resize {
     pub(in crate::actor::reactor) fn land(self) { let _ = self.commands.try_send(Command::Land); }
 }
 
+// Before the ready signal, no command can have been sent. Once the presenter
+// selects live motion, stop before the next capture or surface allocation.
+fn still_preparing(rx: &Receiver<Command>) -> Option<()> {
+    if matches!(rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)) {
+        Some(())
+    } else {
+        count(&METRICS.cancelled_during_setup);
+        None
+    }
+}
+
 fn run(
     tiles: [Tile; 2],
     bounds: CGRect,
@@ -119,7 +199,9 @@ fn run(
     ready: Sender<()>,
     rx: Receiver<Command>,
 ) -> Option<()> {
+    still_preparing(&rx)?;
     if !CGPreflightScreenCaptureAccess() {
+        count(&METRICS.permission_denied);
         return None;
     }
     let local = CGRect::new(CGPoint::ZERO, bounds.size);
@@ -132,12 +214,20 @@ fn run(
     });
     let mut layers = Vec::with_capacity(2);
     for (wid, from, to) in tiles {
+        still_preparing(&rx)?;
         let id = WindowServerId::from(wid);
-        let info = window_server::get_window(id)?;
-        if info.pid != wid.pid || !info.frame.same_as(from) || info.layer != 0 {
+        if !window_server::get_window(id)
+            .is_some_and(|info| info.pid == wid.pid && info.frame.same_as(from) && info.layer == 0)
+        {
+            count(&METRICS.window_changed);
             return None;
         }
-        let picture = Picture::take(id, CLOSE_CAPTURE_OPTIONS, from.size)?;
+        still_preparing(&rx)?;
+        let Some(picture) = Picture::take(id, CLOSE_CAPTURE_OPTIONS, from.size) else {
+            count(&METRICS.capture_failed);
+            return None;
+        };
+        still_preparing(&rx)?;
         let layer = CALayer::layer();
         show_picture(&layer, &picture);
         with_disabled_actions(|| {
@@ -157,9 +247,15 @@ fn run(
         });
         layers.push(layer);
     }
-    let window = CgsWindow::new_compositor(bounds, 0.).ok()?;
+    still_preparing(&rx)?;
+    let failed = |_: &super::CgsWindowError| count(&METRICS.setup_failed);
+    let window = CgsWindow::new_compositor(bounds, 0.).inspect_err(failed).ok()?;
     window.disable_shadow();
-    let surface = WindowSurface::new(window.id(), local, &root).ok()?;
+    // Use the same visibility and input behavior as opening overlays.
+    window.set_alpha(1.).inspect_err(failed).ok()?;
+    window.set_tags(1 << 3).inspect_err(failed).ok()?;
+    still_preparing(&rx)?;
+    let surface = WindowSurface::new(window.id(), local, &root).inspect_err(failed).ok()?;
     let overlay = Overlay {
         surface,
         window,
@@ -171,7 +267,7 @@ fn run(
     let Command::Start(duration) = rx.recv().ok()? else {
         return None;
     };
-    overlay.window.order_above(None).ok()?;
+    overlay.window.order_above(None).inspect_err(failed).ok()?;
     with_disabled_actions(|| {
         for layer in layers {
             animate_transform(
@@ -184,6 +280,7 @@ fn run(
         }
     });
     overlay.surface.flush();
+    count(&METRICS.presented);
     // Closing the channel cancels a capture or a running animation immediately.
     let Command::Land =
         rx.recv_timeout(duration.saturating_add(Duration::from_millis(100))).ok()?
@@ -205,21 +302,68 @@ fn run(
 mod tests {
     use super::*;
     #[test]
+    fn dropping_a_late_overlay_stops_preparation_before_more_capture_work() {
+        let (_notify, ready) = bounded(1);
+        let (commands, rx) = bounded(2);
+        let overlay = Resize { ready, commands };
+        assert!(still_preparing(&rx).is_some());
+        assert_eq!(
+            overlay.poll_start(
+                Duration::from_millis(220),
+                Duration::ZERO,
+                Duration::from_millis(16)
+            ),
+            Playback::Live
+        );
+        drop(overlay);
+        assert!(still_preparing(&rx).is_none());
+        let stats = serde_json::to_value(&*METRICS).unwrap();
+        assert!(stats["missed_deadline"].as_u64().unwrap() >= 1);
+        assert!(stats["cancelled_during_setup"].as_u64().unwrap() >= 1);
+    }
+
+    #[test]
     fn missing_or_failed_capture_keeps_live_frames_eligible() {
         let (notify, ready) = bounded(1);
         let (commands, rx) = bounded(2);
         let overlay = Resize { ready, commands };
         let duration = Duration::from_millis(220);
-        assert!(!overlay.start(duration));
+        assert_eq!(
+            overlay.poll_start(duration, duration, Duration::ZERO),
+            Playback::Live
+        );
         assert!(rx.try_recv().is_err());
         notify.send(()).unwrap();
-        assert!(overlay.start(duration));
+        assert_eq!(
+            overlay.poll_start(duration, duration, Duration::ZERO),
+            Playback::Started
+        );
         assert!(overlay.running());
         assert!(matches!(rx.try_recv().unwrap(),Command::Start(d) if d == duration));
         drop(notify);
         assert!(!overlay.running());
         drop(overlay);
         assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn fast_display_allows_a_bounded_retry_before_live_motion() {
+        let (notify, ready) = bounded(1);
+        let (commands, rx) = bounded(2);
+        let overlay = Resize { ready, commands };
+        let ms = Duration::from_millis;
+        let poll = |elapsed, interval| overlay.poll_start(ms(220), ms(elapsed), ms(interval));
+        assert_eq!(poll(4, 4), Playback::Pending);
+        assert_eq!(poll(8, 4), Playback::Pending);
+        assert_eq!(poll(12, 4), Playback::Live);
+        assert_eq!(poll(16, 16), Playback::Live);
+        assert_eq!(overlay.poll_start(ms(12), ms(4), ms(4)), Playback::Live);
+        assert!(rx.is_empty());
+        notify.send(()).unwrap();
+        assert_eq!(poll(8, 4), Playback::Started);
+        assert!(matches!(rx.try_recv(), Ok(Command::Start(t)) if t == ms(216)));
+        drop(notify);
+        assert_eq!(poll(4, 4), Playback::Live);
     }
 
     #[test]
@@ -231,6 +375,7 @@ mod tests {
         let right = rect(510., 400.);
         let pair = [(a, left, rect(0., 300.)), (b, right, rect(310., 600.))];
         assert_eq!(split_bounds(pair), Some(rect(0., 910.)));
+        assert!(split_bounds([(a, left, rect(0., f64::NAN)), (b, right, left)]).is_none());
         assert!(split_bounds([(a, left, right), (b, right, left)]).is_none());
         assert!(split_bounds([(a, left, rect(0., 300.)), (b, right, rect(310., 650.))]).is_none());
         assert!(
