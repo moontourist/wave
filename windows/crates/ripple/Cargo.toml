@@ -1,0 +1,21 @@
+[package]
+default-run = "ripple"
+name = "ripple"
+description = "A tiling window manager for Windows with smooth motion, ported from wave"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ripple-client = { path = "../ripple-client" }
+ripple-core = { path = "../ripple-core" }
+ripple-protocol = { path = "../ripple-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+ripple-win32 = { path = "../ripple-win32" }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+
+[lints]
+workspace = true

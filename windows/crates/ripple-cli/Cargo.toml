@@ -1,0 +1,17 @@
+[package]
+default-run = "ripple-cli"
+name = "ripple-cli"
+description = "Talks to a running ripple: queries, commands and events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+clap = { workspace = true }
+ripple-client = { path = "../ripple-client" }
+ripple-protocol = { path = "../ripple-protocol" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

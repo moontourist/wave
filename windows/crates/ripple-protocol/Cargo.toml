@@ -1,0 +1,15 @@
+[package]
+name = "ripple-protocol"
+description = "The messages ripple and the programs that talk to it send each other"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ripple-config-derive = { path = "../ripple-config-derive" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -2,7 +2,14 @@
 
 ![[~] wave: a tiling window manager for macOS](assets/logo.png)
 
-A tiling window manager for macOS, with smooth animations and a codebase that stays up when something goes wrong.
+A tiling window manager for macOS and Windows, with smooth spring animations and per-display workspaces.
+
+| Platform | Download | Setup |
+| --- | --- | --- |
+| macOS · Apple silicon | [Latest stable release](https://github.com/moontourist/wave/releases/latest) | [Install on macOS](#install-on-macos) |
+| Windows · x64 | [Windows beta 1](https://github.com/moontourist/wave/releases/tag/windows-v0.1.0-beta.1) | [Windows guide, shortcuts and recovery](windows/README.md) |
+
+The Windows beta builds on [Ripple](https://github.com/moontourist/ripple) and uses its existing settings. The rest of this page covers macOS.
 
 wave is built on [rift](https://github.com/acsandmann/rift) by acsandmann, which includes code from glide-wm by tmandry. Licensed under Apache 2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
@@ -17,7 +24,7 @@ wave is built on [rift](https://github.com/acsandmann/rift) by acsandmann, which
 - **Scriptable.** A Mach-port IPC lets other programs (sketchybar and others) query wave and react to its events.
 - **Hard to crash.** Unexpected input becomes an error or a logged fallback, never a panic, and every `unsafe` block does one thing and says why it's sound.
 
-## Install
+## Install on macOS
 1. On Apple silicon, download the macOS zip from [Releases](https://github.com/moontourist/wave/releases/latest), unzip it, and move `wave.app` to `/Applications`. The download is ad hoc signed. See the release notes for the macOS quarantine notice. To build from source, run `cargo build --release && scripts/bundle.sh` and move `target/release/wave.app` to `/Applications`.
 2. For a new installation, copy `wave.default.toml` to `~/.config/wave/config.toml` and edit it to taste.
 3. `/Applications/wave.app/Contents/MacOS/wave service install`, then the same with `service start`.

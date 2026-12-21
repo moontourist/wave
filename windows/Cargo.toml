@@ -1,0 +1,70 @@
+[workspace]
+members = ["crates/wave-motion", "crates/ripple-cli", "crates/ripple-client", "crates/ripple-config-derive", "crates/ripple-core", "crates/ripple", "crates/ripple-protocol", "crates/ripple-win32"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0-beta.1"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/moontourist/wave"
+
+[workspace.dependencies]
+anyhow = "1.0.83"
+ascii_tree = "0.1.1"
+clap = { version = "4.5.4", features = ["derive"] }
+dashmap = "6.1.0"
+dirs = "6.0.0"
+enum_dispatch = "0.3.13"
+parking_lot = "0.12"
+pretty_assertions = "1.4.0"
+regex = "1.11.0"
+ron = "0.11.0"
+rustc-hash = "2.1.1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_with = "3.9.0"
+slotmap = { version = "1.0.7", features = ["serde"] }
+strum = { version = "0.27.2", features = ["derive"] }
+tempfile = "3.17.1"
+tokio = { version = "1.35.1", features = ["sync"] }
+toml = { version = "0.9.2", features = ["display", "parse", "serde"], default-features = false }
+toml_edit = { version = "0.23.10", features = ["serde"] }
+serde_json = "1.0.145"
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.18", default-features = false, features = ["std", "ansi"] }
+
+# The scadoshi-rust lint set. CI turns warnings into errors.
+[workspace.lints.rust]
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+must_use_candidate = "allow"
+# No panics outside tests (clippy.toml allows them in tests).
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+unreachable = "warn"
+todo = "warn"
+unimplemented = "warn"
+indexing_slicing = "warn"
+string_slice = "warn"
+panic_in_result_fn = "warn"
+exit = "warn"
+# Style and safety.
+as_conversions = "warn"
+wildcard_enum_match_arm = "warn"
+clone_on_ref_ptr = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+dbg_macro = "warn"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

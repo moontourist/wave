@@ -1,0 +1,5 @@
+# Every text file is LF in every checkout, so tests that compare files byte for byte pass on
+# machines that check out with CRLF.
+* text=auto eol=lf
+*.png binary
+*.ttf binary

@@ -1,0 +1,12 @@
+Wave for Windows (based on ripple)
+Copyright 2026 moontourist
+
+ripple is a modified version of wave (https://github.com/moontourist/wave),
+copyright moontourist, 2026, which is a modified version of rift
+(https://github.com/acsandmann/rift), copyright acsandmann, 2025, which
+includes code from glide-wm, copyright tmandry, 2025. All three are licensed
+under the Apache License, Version 2.0.
+
+ripple started from wave commit 711ac75 (release 0.2.0). The Windows port
+includes modifications from https://github.com/moontourist/ripple through
+ed424e0 and subsequent development for Wave Preview 4.

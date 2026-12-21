@@ -1,0 +1,18 @@
+[package]
+name = "ripple-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Synchronous client for ripple's named pipe IPC"
+
+[dependencies]
+ripple-protocol = { path = "../ripple-protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+ripple-win32 = { path = "../ripple-win32" }
+
+[lints]
+workspace = true
