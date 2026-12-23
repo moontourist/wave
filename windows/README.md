@@ -1,6 +1,6 @@
 # Wave for Windows
 
-[Download the x64 beta ZIP](https://github.com/moontourist/wave/releases/download/windows-v0.1.0-beta.1/wave-0.1.0-beta.1-windows-x86_64.zip) · [Release notes and checksums](https://github.com/moontourist/wave/releases/tag/windows-v0.1.0-beta.1)
+[Download Dev 4 for Windows x64](https://github.com/moontourist/wave/releases/download/windows-v0.1.0-beta.1.dev.4/wave-0.1.0-beta.1.dev.4-windows-x86_64.zip) · [Release notes and checksums](https://github.com/moontourist/wave/releases/tag/windows-v0.1.0-beta.1.dev.4)
 
 Wave tiles windows on each monitor, animates moves and resizes on a spring, and lets you drag windows between workspaces in Overview. Choose a layout per workspace, from binary splits to scrolling columns or floating windows.
 
@@ -11,7 +11,7 @@ Wave tiles windows on each monitor, animates moves and resizes on a spring, and 
 3. Run `wave.exe`. It immediately tiles eligible windows across your monitors. To preview placements first, open PowerShell in the extracted folder and run `.\wave.exe --dry-run`. Quit the dry run before starting Wave normally.
 4. Hold **Caps Lock** and press **2**, then **1** to switch workspaces and return. Use the tray menu to open Settings, enable **start with windows**, or quit.
 
-Coming from [Ripple](https://github.com/moontourist/ripple)? The beta shares its settings, named pipe, startup entry and single-instance guard. Some labels still say **ripple**. If Ripple already starts at sign-in, turn **start with windows** off and back on from the new build to update the executable path.
+**Upgrading from an earlier Wave build or [Ripple](https://github.com/moontourist/ripple)?** Wave shares Ripple's settings, named pipe, startup entry and single-instance guard. Some labels still say **ripple**. If the previous build starts at sign-in, turn **start with windows** off and back on from Dev 4 to update the executable path.
 
 ## Default shortcuts
 

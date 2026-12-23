@@ -4,6 +4,23 @@ All notable changes to wave are listed here. The format follows [Keep a Changelo
 
 ## [Unreleased]
 
+## [Windows Dev 4](https://github.com/moontourist/wave/releases/tag/windows-v0.1.0-beta.1.dev.4) - 2026-12-22
+
+Windows x64 prerelease `0.1.0-beta.1.dev.4`. This includes the changes from development builds 1 through 4 since [Windows Beta 1](https://github.com/moontourist/wave/releases/tag/windows-v0.1.0-beta.1).
+
+### Fixed
+- Reversing a split while one window is still catching up now replaces its pending resize. Returning quickly to a workspace also supersedes an earlier request to hide its windows.
+- Delayed animation ticks skip missed resize steps. Short animations wait for their final deadline, and unrelated layout changes preserve motion already in progress.
+- With `mouse_follows_focus` enabled, Wave waits until Windows confirms focus and the tile settles before moving the pointer. Moving the mouse yourself cancels the handoff. Pending requests expire after 400 ms.
+
+### Changed
+- Focus borders reuse a bitmap during resizes and redraw only the edges of hollow outlines. Wave frees the drawing bitmap when motion and fades settle or the overlay hides.
+- In three paired tests at up to 2560 pixels wide, the median p95 time to update an outline fell from 2.264 ms in Dev 3 to 0.618 ms in Dev 4. The [benchmark details](https://github.com/moontourist/wave/blob/windows-v0.1.0-beta.1.dev.4/windows/README.md#focus-borders-in-development-build-4) cover drawing time in an isolated Windows session. Desktop performance also depends on each app and the compositor.
+
+### Added
+- `wave-cli.exe query metrics` reports display refresh rates, per-process and per-display motion timings, placement corrections, focus confirmation, skipped ticks and outline resize costs.
+- Contributors can run headless checks, benchmark focus borders and build verified Windows x64 ZIPs with SHA-256 checksums.
+
 ## [0.3.0-rc.1] - 2026-12-17
 
 ### Added

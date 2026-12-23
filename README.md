@@ -7,7 +7,7 @@ A tiling window manager for macOS and Windows, with smooth spring animations and
 | Platform | Download | Setup |
 | --- | --- | --- |
 | macOS · Apple silicon | [Latest stable release](https://github.com/moontourist/wave/releases/latest) | [Install on macOS](#install-on-macos) |
-| Windows · x64 | [Windows beta 1](https://github.com/moontourist/wave/releases/tag/windows-v0.1.0-beta.1) | [Windows guide, shortcuts and recovery](windows/README.md) |
+| Windows · x64 | [Windows Dev 4 prerelease](https://github.com/moontourist/wave/releases/tag/windows-v0.1.0-beta.1.dev.4) | [Windows guide, shortcuts and recovery](windows/README.md) |
 
 The Windows beta builds on [Ripple](https://github.com/moontourist/ripple) and uses its existing settings. The rest of this page covers macOS.
 
