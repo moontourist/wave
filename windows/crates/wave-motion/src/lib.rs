@@ -99,19 +99,37 @@ impl Timeline {
 
     /// Delivers at most one sample per wake and skips missed deadlines.
     pub fn advance(&mut self, now: Instant, slack: Duration) -> Option<f64> {
-        if self.done || self.remaining(now)? > slack.max(Duration::from_micros(1)) {
+        if self.done {
             return None;
         }
-        if self.first && now.saturating_duration_since(self.started) < self.duration {
-            self.started = now.checked_sub(self.interval).unwrap_or(now);
+        // Only ordinary samples may be taken early. A nearby landing deadline
+        // must not generate an extra resize just before the exact final write.
+        if now.saturating_duration_since(self.started) >= self.duration {
+            self.done = true;
+            return Some(1.);
         }
-        self.first = false;
+        let tolerance = slack.max(Duration::from_micros(1)).min(self.interval / 2);
+        if self.next.saturating_duration_since(now) > tolerance
+            || self.next.saturating_duration_since(self.started) >= self.duration
+        {
+            return None;
+        }
+        if self.first {
+            // Keep the sample cadence aligned with the rebased spring after a late start.
+            self.started = now.checked_sub(self.interval).unwrap_or(now);
+            self.next = now;
+            self.first = false;
+        }
         let elapsed = now.saturating_duration_since(self.started);
         self.done = elapsed >= self.duration;
         if self.done {
             return Some(1.);
         }
-        let missed = now.saturating_duration_since(self.next).as_nanos() / self.interval.as_nanos();
+        // Use the same cutoff as admission. Otherwise a delayed wake just before
+        // another deadline can service that deadline twice.
+        let cutoff = now.checked_add(tolerance).unwrap_or(now);
+        let missed =
+            cutoff.saturating_duration_since(self.next).as_nanos() / self.interval.as_nanos();
         self.next = u32::try_from(missed + 1)
             .ok()
             .and_then(|count| self.interval.checked_mul(count))
@@ -124,6 +142,57 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_wake_consumes_deadlines_already_within_slack() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut clock = Timeline::start(start, ms(16), ms(220));
+        assert!(clock.advance(start + ms(16), ms(2)).is_some());
+        // A stall misses 32 ms and ends within the sampling window for 48 ms.
+        assert!(clock.advance(start + ms(47), ms(2)).is_some());
+        assert_eq!(clock.advance(start + ms(47), ms(2)), None);
+        assert_eq!(clock.advance(start + ms(51), ms(2)), None);
+        assert!(clock.advance(start + ms(64), ms(2)).is_some());
+    }
+
+    #[test]
+    fn a_late_first_sample_does_not_trigger_an_immediate_second_write() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut clock = Timeline::start(start, ms(16), ms(220));
+        assert!(clock.advance(start + ms(27), ms(2)).is_some());
+        assert_eq!(clock.advance(start + ms(31), ms(2)), None);
+        assert!(clock.advance(start + ms(43), ms(2)).is_some());
+    }
+
+    #[test]
+    fn slack_cannot_turn_a_landing_into_an_early_write() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        for duration in [16, 32] {
+            let mut clock = Timeline::start(start, ms(16), ms(duration));
+            if duration == 32 {
+                assert_eq!(clock.advance(start + ms(16), ms(2)), Some(0.5));
+            }
+            assert_eq!(clock.advance(start + ms(duration - 1), ms(2)), None);
+            assert_eq!(clock.advance(start + ms(duration), ms(2)), Some(1.));
+        }
+    }
+
+    #[test]
+    fn the_last_wake_does_not_force_an_extra_intermediate_sample() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut clock = Timeline::start(start, ms(16), ms(50));
+        for n in [16, 32, 48] {
+            assert!(clock.advance(start + ms(n), ms(2)).is_some());
+        }
+        assert_eq!(clock.advance(start + ms(49), ms(2)), None);
+        assert_eq!(clock.advance(start + ms(50), ms(2)), Some(1.));
+        assert!(clock.complete());
+    }
+
     #[test]
     fn impossible_rates_are_rejected() {
         for fps in [f64::INFINITY, f64::NAN, 0., -1., 1e-300, 1e30] {

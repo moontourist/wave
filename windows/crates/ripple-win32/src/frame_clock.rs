@@ -29,10 +29,65 @@ enum Schedule {
     Stop,
 }
 
+/// What woke the manager. Idle deadlines must not contribute to motion cadence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeSource {
+    /// The shared compositor clock signalled.
+    Compositor,
+    /// The compositor wait failed or timed out.
+    Fallback,
+    /// A one-shot verification or focus deadline expired.
+    Deadline,
+}
+
+/// Timing of one delivered wake, before the manager started handling it.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameTiming {
+    /// Origin of this message.
+    pub source: WakeSource,
+    /// Time from posting the message until dispatch.
+    pub queue_delay: Duration,
+    /// Gap between consecutive posts of the same source during continuous motion.
+    pub interval: Option<Duration>,
+    /// Additional ticks skipped while this message was pending.
+    pub coalesced: u64,
+}
+
 #[derive(Debug, Default)]
 struct State {
     schedule: Schedule,
-    pending: Option<Instant>,
+    pending: Option<(Instant, WakeSource)>,
+    previous: Option<(Instant, WakeSource)>,
+    coalesced: u64,
+}
+
+impl State {
+    fn post(&mut self, at: Instant, source: WakeSource) -> bool {
+        if self.pending.is_some() {
+            self.coalesced = self.coalesced.saturating_add(1);
+            return false;
+        }
+        self.pending = Some((at, source));
+        true
+    }
+
+    fn acknowledge(&mut self, started: Instant, continuous: bool) -> Option<FrameTiming> {
+        let (sent, source) = self.pending.take()?;
+        let interval = self
+            .previous
+            .take()
+            .filter(|&(_, last)| last == source && source != WakeSource::Deadline)
+            .map(|(previous, _)| sent.saturating_duration_since(previous));
+        if continuous && source != WakeSource::Deadline {
+            self.previous = Some((sent, source));
+        }
+        Some(FrameTiming {
+            source,
+            queue_delay: started.saturating_duration_since(sent),
+            interval,
+            coalesced: std::mem::take(&mut self.coalesced),
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -76,7 +131,12 @@ impl FrameClock {
     pub fn run(&self) { self.shared.update(|s| s.schedule = Schedule::Frames); }
 
     /// Stops continuous ticks and cancels any scheduled wake.
-    pub fn pause(&self) { self.shared.update(|s| s.schedule = Schedule::Paused); }
+    pub fn pause(&self) {
+        self.shared.update(|s| {
+            s.schedule = Schedule::Paused;
+            s.previous = None;
+        });
+    }
 
     /// Schedules the earliest idle check without interrupting continuous animation.
     pub fn wake_at(&self, deadline: Instant) {
@@ -88,7 +148,13 @@ impl FrameClock {
     }
 
     /// Acknowledges the last tick. No second message can be posted before this.
-    pub fn ticked(&self) { self.shared.update(|s| s.pending = None); }
+    pub fn ticked(&self) {
+        self.shared.update(|s| {
+            s.pending = None;
+            s.coalesced = 0;
+            s.previous = None;
+        });
+    }
 
     /// Acknowledges and schedules in one critical section. Returns the time spent in the
     /// Windows message queue, measured up to the start of this frame's handler.
@@ -98,16 +164,27 @@ impl FrameClock {
         continuous: bool,
         next_check: Option<Instant>,
     ) -> Option<Duration> {
-        let mut delay = None;
+        self.finish_frame_with_timing(started, continuous, next_check)
+            .map(|timing| timing.queue_delay)
+    }
+
+    /// Acknowledges the wake and returns cadence and queue timings in the same critical section.
+    pub fn finish_frame_with_timing(
+        &self,
+        started: Instant,
+        continuous: bool,
+        next_check: Option<Instant>,
+    ) -> Option<FrameTiming> {
+        let mut timing = None;
         self.shared.update(|state| {
-            delay = state.pending.take().map(|sent| started.saturating_duration_since(sent));
+            timing = state.acknowledge(started, continuous);
             state.schedule = if continuous {
                 Schedule::Frames
             } else {
                 next_check.map_or(Schedule::Paused, Schedule::Once)
             };
         });
-        delay
+        timing
     }
 }
 
@@ -123,7 +200,7 @@ impl Drop for FrameClock {
 fn tick(shared: &Shared, signaller: Signaller, code: u32, fallback: Duration) {
     let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
-        match state.schedule {
+        let source = match state.schedule {
             Schedule::Stop => return,
             Schedule::Paused => {
                 state = shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
@@ -143,6 +220,7 @@ fn tick(shared: &Shared, signaller: Signaller, code: u32, fallback: Duration) {
                     continue;
                 }
                 state.schedule = Schedule::Paused;
+                WakeSource::Deadline
             }
             Schedule::Frames => {
                 drop(state);
@@ -163,13 +241,17 @@ fn tick(shared: &Shared, signaller: Signaller, code: u32, fallback: Duration) {
                         .unwrap_or_else(PoisonError::into_inner)
                         .0;
                 }
-                if state.schedule != Schedule::Frames || state.pending.is_some() {
+                if state.schedule != Schedule::Frames {
                     continue;
                 }
+                if ticked == 0 {
+                    WakeSource::Compositor
+                } else {
+                    WakeSource::Fallback
+                }
             }
-        }
-        state.pending = Some(Instant::now());
-        if !signaller.signal(code) {
+        };
+        if state.post(Instant::now(), source) && !signaller.signal(code) {
             return;
         }
     }
@@ -181,6 +263,33 @@ mod tests {
 
     use super::*;
     use crate::events::{self, Event, Flow};
+
+    #[test]
+    fn cadence_uses_post_times_and_excludes_idle_and_fallback_boundaries() {
+        let mut state = State::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(state.post(at(0), WakeSource::Compositor));
+        assert!(!state.post(at(4), WakeSource::Compositor));
+        let first = state.acknowledge(at(6), true).unwrap();
+        assert_eq!(first.coalesced, 1);
+        assert_eq!(first.queue_delay, Duration::from_millis(6));
+        assert_eq!(first.interval, None);
+        assert!(state.post(at(8), WakeSource::Compositor));
+        let second = state.acknowledge(at(9), true).unwrap();
+        assert_eq!(second.interval, Some(Duration::from_millis(8)));
+        assert_eq!(second.coalesced, 0);
+        for (ms, source, running) in [
+            (24, WakeSource::Fallback, true),
+            (28, WakeSource::Compositor, false),
+            (500, WakeSource::Compositor, false),
+            (580, WakeSource::Deadline, true),
+            (584, WakeSource::Compositor, false),
+        ] {
+            assert!(state.post(at(ms), source));
+            assert_eq!(state.acknowledge(at(ms), running).unwrap().interval, None);
+        }
+    }
 
     #[test]
     fn idle_deadline_fires_once_and_can_be_replaced_or_cancelled() {

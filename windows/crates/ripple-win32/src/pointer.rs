@@ -18,12 +18,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, CallNextHookEx, ChildWindowFromPointEx, GetCursorPos,
-    GetDesktopWindow, GetMessageW, HC_ACTION, MSG, PostThreadMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_MOUSEMOVE, WM_QUIT,
+    GetDesktopWindow, GetMessageW, HC_ACTION, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
+    PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_MOUSEMOVE, WM_QUIT,
 };
 
 use crate::events::WM_POINTER;
 use crate::window::native_id;
+
+/// Tag for the zero-distance input sent by the foreground request. It must not
+/// cause focus-follows-mouse to select the window under the stationary cursor.
+pub(crate) const FOCUS_NUDGE: usize = 0x5741_5645;
+
+fn is_focus_nudge(event: &MSLLHOOKSTRUCT) -> bool {
+    event.flags & LLMHF_INJECTED != 0 && event.dwExtraInfo == FOCUS_NUDGE
+}
 
 /// A note that the pointer moved is waiting for the loop.
 static NOTED: AtomicBool = AtomicBool::new(false);
@@ -61,7 +69,7 @@ pub fn is_held(spec: &ripple_core::hotkey::HotkeySpec) -> bool {
 }
 
 /// Whether any mouse button is down.
-fn button_held() -> bool {
+pub fn button_held() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].into_iter().any(|button| {
         // SAFETY: takes a plain value.
         let state = unsafe { GetAsyncKeyState(i32::from(button.0)) };
@@ -72,12 +80,18 @@ fn button_held() -> bool {
 unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == i32::try_from(HC_ACTION).unwrap_or(0)
         && u32::try_from(wparam.0).ok() == Some(WM_MOUSEMOVE)
-        && !NOTED.swap(true, Ordering::AcqRel)
+        && let Ok(address) = usize::try_from(lparam.0)
     {
-        // SAFETY: posts a message with no pointers in it.
-        let posted = unsafe { PostThreadMessageW(TARGET.get(), WM_POINTER, WPARAM(0), LPARAM(0)) };
-        if posted.is_err() {
-            NOTED.store(false, Ordering::Release);
+        let info = std::ptr::with_exposed_provenance::<MSLLHOOKSTRUCT>(address);
+        // SAFETY: for HC_ACTION the mouse hook receives a valid MSLLHOOKSTRUCT for this call.
+        let info = unsafe { info.as_ref() };
+        if !info.is_some_and(is_focus_nudge) && !NOTED.swap(true, Ordering::AcqRel) {
+            // SAFETY: posts a message with no pointers in it.
+            let posted =
+                unsafe { PostThreadMessageW(TARGET.get(), WM_POINTER, WPARAM(0), LPARAM(0)) };
+            if posted.is_err() {
+                NOTED.store(false, Ordering::Release);
+            }
         }
     }
     // SAFETY: passes the hook's own arguments on unchanged.
@@ -188,6 +202,19 @@ mod tests {
     use windows::core::w;
 
     use super::*;
+
+    #[test]
+    fn focus_nudges_leave_physical_and_other_injected_mouse_moves_alone() {
+        let mut event = MSLLHOOKSTRUCT {
+            dwExtraInfo: FOCUS_NUDGE,
+            ..MSLLHOOKSTRUCT::default()
+        };
+        assert!(!is_focus_nudge(&event));
+        event.flags = LLMHF_INJECTED;
+        assert!(is_focus_nudge(&event));
+        event.dwExtraInfo = 0;
+        assert!(!is_focus_nudge(&event));
+    }
 
     /// Moves the real pointer to `point`, as a mouse would.
     fn move_pointer(point: POINT) {

@@ -337,32 +337,48 @@ pub fn set_frame(id: NativeId, target: Rect) -> bool { place(id, target, true) }
 /// move without a resize spares the app laying itself out again, which motion relies on between
 /// size changes.
 pub fn place(id: NativeId, target: Rect, resize: bool) -> bool {
-    place_inner(id, target, resize, true)
+    place_inner(id, target, resize, true, |_| {}).is_some()
 }
 
 /// Places a managed tile without undoing a user minimize while its event is still queued.
 pub fn place_managed(id: NativeId, target: Rect, resize: bool) -> bool {
-    place_inner(id, target, resize, false)
+    place_inner(id, target, resize, false, |_| {}).is_some()
 }
 
-fn place_inner(id: NativeId, target: Rect, resize: bool, restore_minimized: bool) -> bool {
-    let Some(handle) = hwnd(id) else {
-        return false;
-    };
+/// Returns the visible bounds and their sample time immediately before an accepted
+/// placement. Reuses the DWM read needed to compensate for invisible borders.
+pub fn place_managed_observed(
+    id: NativeId,
+    target: Rect,
+    resize: bool,
+) -> Option<(Rect, std::time::Instant)> {
+    place_inner(id, target, resize, false, |bounds| {
+        (bounds, std::time::Instant::now())
+    })
+}
+
+fn place_inner<T>(
+    id: NativeId,
+    target: Rect,
+    resize: bool,
+    restore_minimized: bool,
+    observe: impl FnOnce(Rect) -> T,
+) -> Option<T> {
+    let handle = hwnd(id)?;
     // SAFETY: takes a plain value.
     let is_zoomed = unsafe { IsZoomed(handle) }.as_bool();
     // SAFETY: takes a plain value.
     let is_minimized = unsafe { IsIconic(handle) }.as_bool();
     if !restore_minimized && is_minimized {
-        return false;
+        return None;
     }
     if is_zoomed || is_minimized {
         // SAFETY: takes plain values.
         let _ = unsafe { ShowWindow(handle, SW_RESTORE) };
     }
-    let (Some(outer), Some(visible)) = (outer_frame(handle), visible_rect(handle)) else {
-        return false;
-    };
+    let outer = outer_frame(handle)?;
+    let visible = visible_rect(handle)?;
+    let sample = observe(rect(visible));
     // The invisible border on each side, to add back so the visible part lands on `target`.
     let left = visible.left - outer.left;
     let top = visible.top - outer.top;
@@ -385,7 +401,7 @@ fn place_inner(id: NativeId, target: Rect, resize: bool, restore_minimized: bool
             flags,
         )
     };
-    result.is_ok()
+    result.ok().map(|()| sample)
 }
 
 /// The color of the thin border Windows 11 draws around a window.
@@ -438,9 +454,14 @@ pub fn accent_color() -> Option<(u8, u8, u8)> {
 }
 
 /// Gives a window keyboard focus and brings it to the front.
-pub fn focus(id: NativeId) {
+pub fn focus(id: NativeId) { let _ = request_focus(id); }
+
+/// Reports whether Windows accepted the request. Confirm the foreground separately
+/// before taking any action that depends on activation.
+#[must_use]
+pub fn request_focus(id: NativeId) -> bool {
     let Some(handle) = hwnd(id) else {
-        return;
+        return false;
     };
     // Windows lets a process take focus only right after it gets input. A mouse move of zero
     // counts as input and moves nothing.
@@ -453,7 +474,7 @@ pub fn focus(id: NativeId) {
                 mouseData: 0,
                 dwFlags: MOUSEEVENTF_MOVE,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: crate::pointer::FOCUS_NUDGE,
             },
         },
     };
@@ -461,7 +482,7 @@ pub fn focus(id: NativeId) {
     // SAFETY: one fully initialized INPUT, with its size.
     let _ = unsafe { SendInput(&[nudge], size) };
     // SAFETY: takes a plain value.
-    let _ = unsafe { SetForegroundWindow(handle) };
+    unsafe { SetForegroundWindow(handle) }.as_bool()
 }
 
 /// Transfers input away from a parked window when the destination is empty.

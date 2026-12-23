@@ -838,7 +838,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "ripple"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.1.dev.4"
 dependencies = [
  "ripple-client",
  "ripple-core",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "ripple-cli"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.1.dev.4"
 dependencies = [
  "clap",
  "ripple-client",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "ripple-client"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.1.dev.4"
 dependencies = [
  "ripple-protocol",
  "ripple-win32",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "ripple-config-derive"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.1.dev.4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -881,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "ripple-core"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.1.dev.4"
 dependencies = [
  "anyhow",
  "ascii_tree",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "ripple-protocol"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.1.dev.4"
 dependencies = [
  "ripple-config-derive",
  "serde",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "ripple-win32"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.1.dev.4"
 dependencies = [
  "ripple-core",
  "tracing",
@@ -1417,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "wave-motion"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.1.dev.4"
 
 [[package]]
 name = "windows"

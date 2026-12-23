@@ -128,9 +128,7 @@ impl Manager {
         };
         let space = managed.space;
         let _ = self.engine.handle_event(&mut self.store, LayoutEvent::WindowFocused(space, id));
-        if !self.dry_run {
-            window::focus(native);
-        }
+        self.request_focus(native, false);
         self.last_active_space = Some(space);
         self.relayout();
         self.paint_borders();

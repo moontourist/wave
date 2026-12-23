@@ -401,7 +401,7 @@ impl Manager {
                 not_yet("changing settings over the pipe; edit the config file"),
             ),
             RippleCommand::Metrics(_) => {
-                let metrics = self.metrics.snapshot();
+                let metrics = self.metrics_snapshot();
                 tracing::info!(%metrics);
                 (Flow::Continue, Ok(metrics))
             }
@@ -470,7 +470,7 @@ impl Manager {
             | RippleRequest::UnsubscribeCli { .. }
             | RippleRequest::ApplySettingsSource { .. }
             | RippleRequest::ReloadSettingsSource => Err("answered elsewhere".to_owned()),
-            RippleRequest::GetMetrics => Ok(self.metrics.snapshot()),
+            RippleRequest::GetMetrics => Ok(self.metrics_snapshot()),
             other @ (RippleRequest::SetShortcutRecording { .. }
             | RippleRequest::InitializeSettings
             | _) => not_yet(&format!("{other:?}")),

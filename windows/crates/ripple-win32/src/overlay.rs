@@ -6,20 +6,19 @@ use std::sync::OnceLock;
 
 use ripple_core::geometry::Rect;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HGDIOBJ,
-    SelectObject,
-};
+use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+    ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
 use crate::window::px;
+mod surface;
+use surface::Surface;
 
 /// How a shape looks: its color, and how opaque its fill and its edge are.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,6 +142,7 @@ fn class() -> bool {
 #[derive(Debug)]
 pub struct Overlay {
     window: HWND,
+    surface: Option<Surface>,
     /// What's showing (frame, look, and constant alpha byte), to skip repainting the same thing.
     showing: Option<(Rect, Look, u8)>,
 }
@@ -176,7 +176,11 @@ impl Overlay {
             )
         }
         .ok()?;
-        Some(Self { window, showing: None })
+        Some(Self {
+            window,
+            surface: None,
+            showing: None,
+        })
     }
 
     /// Shows a rounded rectangle in `look` filling `frame`, in physical pixels. The same shape
@@ -184,8 +188,7 @@ impl Overlay {
     pub fn show(&mut self, frame: Rect, look: Look) { self.show_with_opacity(frame, look, 1.0); }
 
     /// Shows a rounded rectangle in `look` filling `frame`, scaled by overall `opacity` (`0.0` to
-    /// `1.0`). Changing only position or opacity updates the layered window in hardware without
-    /// repainting pixels.
+    /// `1.0`). Changing only position or opacity reuses the current pixels.
     pub fn show_with_opacity(&mut self, frame: Rect, look: Look, opacity: f64) {
         let alpha = byte(opacity);
         if alpha == 0 {
@@ -195,129 +198,60 @@ impl Overlay {
         if self.showing == Some((frame, look, alpha)) {
             return;
         }
-        if let Some((shown, shown_look, _)) = self.showing
-            && shown_look == look
-            && shown.size == frame.size
-            && self.reposition_and_fade(frame, alpha)
-        {
-            self.showing = Some((frame, look, alpha));
-            return;
-        }
         let (Ok(width), Ok(height)) = (
             u32::try_from(px(frame.size.width)),
             u32::try_from(px(frame.size.height)),
         ) else {
+            self.hide();
             return;
         };
-        if width == 0 || height == 0 || !self.draw(frame, width, height, look, alpha) {
+        if width == 0 || height == 0 {
             self.hide();
             return;
         }
-        self.showing = Some((frame, look, alpha));
-        // SAFETY: the window is this overlay's own.
-        let _ = unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
-    }
-
-    /// Paints the shape into the window at `frame` with overall `alpha`. Returns whether Windows
-    /// took it.
-    fn draw(&self, frame: Rect, width: u32, height: u32, look: Look, alpha: u8) -> bool {
-        // Keep the 32-bit DIB byte count representable even for invalid desktop bounds.
-        if u64::from(width) * u64::from(height) > u64::from(i32::MAX.unsigned_abs()) / 4 {
-            return false;
-        }
-        let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
-            return false;
-        };
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(0),
-                biWidth: w,
-                // Negative: the first row is the top one.
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..BITMAPINFOHEADER::default()
-            },
-            ..BITMAPINFO::default()
-        };
-        // SAFETY: takes no pointers; no device means one like the screen.
-        let memory = unsafe { CreateCompatibleDC(None) };
-        if memory.is_invalid() {
-            return false;
-        }
-        let mut bits = std::ptr::null_mut();
-        // SAFETY: `info` describes a 32-bit bitmap and outlives the call; `bits` is a valid out
-        // pointer.
-        let bitmap = unsafe {
-            CreateDIBSection(
-                Some(memory),
-                &raw const info,
-                DIB_RGB_COLORS,
-                &raw mut bits,
-                None,
-                0,
-            )
-        };
-        let drawn = bitmap.is_ok_and(|bitmap| {
-            if bits.is_null() {
-                // SAFETY: the new bitmap was never selected.
-                let _ = unsafe { DeleteObject(HGDIOBJ::from(bitmap)) };
-                return false;
-            }
-            let mut dest = bits.cast::<[u8; 4]>();
-            paint_rows(width, height, look, |row| {
-                // SAFETY: the fresh, top-down 32-bit DIB has exactly height rows of width
-                // pixels with no padding. The scanline is a separate allocation.
-                unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), dest, row.len()) };
-                dest = dest.wrapping_add(row.len());
-            });
-            // SAFETY: both are live handles made above.
-            let previous = unsafe { SelectObject(memory, HGDIOBJ::from(bitmap)) };
-            let blend = BLENDFUNCTION {
-                BlendOp: u8::try_from(AC_SRC_OVER).unwrap_or(0),
-                BlendFlags: 0,
-                SourceConstantAlpha: alpha,
-                AlphaFormat: u8::try_from(AC_SRC_ALPHA).unwrap_or(1),
-            };
-            let at = POINT {
-                x: px(frame.origin.x),
-                y: px(frame.origin.y),
-            };
-            let size = SIZE { cx: w, cy: h };
-            let source = POINT::default();
-            // SAFETY: every pointer is to a local that outlives the call; the bitmap is
-            // selected into `memory`.
-            let updated = unsafe {
-                UpdateLayeredWindow(
-                    self.window,
-                    None,
-                    Some(&raw const at),
-                    Some(&raw const size),
-                    Some(memory),
-                    Some(&raw const source),
-                    COLORREF(0),
-                    Some(&raw const blend),
-                    ULW_ALPHA,
-                )
-            };
-            // SAFETY: puts back what was selected before.
-            let _ = unsafe { SelectObject(memory, previous) };
-            // SAFETY: the bitmap is no longer selected anywhere.
-            let _ = unsafe { DeleteObject(HGDIOBJ::from(bitmap)) };
-            updated.is_ok()
-        });
-        // SAFETY: the device context was made above and nothing is selected into it.
-        let _ = unsafe { DeleteDC(memory) };
-        drawn
-    }
-
-    /// Moves the shape showing to `frame`'s corner and updates its overall opacity in hardware
-    /// without re-rasterizing pixels. Returns whether Windows took it.
-    fn reposition_and_fade(&self, frame: Rect, alpha: u8) -> bool {
         let at = POINT {
             x: px(frame.origin.x),
             y: px(frame.origin.y),
+        };
+        let moved = self.showing.is_some_and(|(shown, style, opacity)| {
+            style == look && opacity == alpha && shown.size == frame.size && self.move_to(at)
+        });
+        if !moved && !self.draw(at, width, height, look, alpha) {
+            self.hide();
+            return;
+        }
+        if self.showing.replace((frame, look, alpha)).is_none() {
+            // SAFETY: the window is this overlay's own.
+            let _ = unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
+        }
+    }
+
+    fn move_to(&self, at: POINT) -> bool {
+        // SAFETY: only reposition the overlay, preserving focus, size and stacking.
+        unsafe {
+            SetWindowPos(
+                self.window,
+                None,
+                at.x,
+                at.y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            )
+        }
+        .is_ok()
+    }
+
+    fn draw(&mut self, at: POINT, width: u32, height: u32, look: Look, alpha: u8) -> bool {
+        let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
+            return false;
+        };
+        if !self.surface.as_ref().is_some_and(|s| s.fits(width, height)) {
+            self.surface = None;
+            self.surface = Surface::new(width, height);
+        }
+        let Some(dc) = self.surface.as_mut().and_then(|s| s.render(width, height, look)) else {
+            return false;
         };
         let blend = BLENDFUNCTION {
             BlendOp: u8::try_from(AC_SRC_OVER).unwrap_or(0),
@@ -325,26 +259,32 @@ impl Overlay {
             SourceConstantAlpha: alpha,
             AlphaFormat: u8::try_from(AC_SRC_ALPHA).unwrap_or(1),
         };
-        // SAFETY: both structs outlive the call; with no size and no picture, Windows moves and
-        // updates constant alpha on the existing layered surface in hardware.
-        let moved = unsafe {
+        let size = SIZE { cx: w, cy: h };
+        let source = POINT::default();
+        // SAFETY: only the painted rectangle is submitted, within the selected bitmap.
+        // All arguments and the surface remain live through this synchronous call.
+        unsafe {
             UpdateLayeredWindow(
                 self.window,
                 None,
                 Some(&raw const at),
-                None,
-                None,
-                None,
+                Some(&raw const size),
+                Some(dc),
+                Some(&raw const source),
                 COLORREF(0),
                 Some(&raw const blend),
                 ULW_ALPHA,
             )
-        };
-        moved.is_ok()
+        }
+        .is_ok()
     }
+
+    /// Release the drawing bitmap when motion settles. Windows retains the visible image.
+    pub fn release_pixels(&mut self) { self.surface = None; }
 
     /// Hides the shape.
     pub fn hide(&mut self) {
+        self.release_pixels();
         if self.showing.take().is_some() {
             // SAFETY: the window is this overlay's own.
             let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
@@ -439,6 +379,107 @@ mod tests {
     }
 
     #[test]
+    fn moves_fades_and_resizes_preserve_the_visible_rectangle_and_release_on_hide() {
+        use ripple_core::geometry::{Point, Size};
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+        let mut overlay = Overlay::new().unwrap();
+        for (x, w, h, opacity) in [
+            (30, 150, 80, 1.),
+            (50, 150, 80, 1.),
+            (50, 150, 80, 0.4),
+            (40, 220, 110, 1.),
+            (60, 260, 140, 1.),
+            (70, 100, 80, 0.7),
+        ] {
+            let frame = Rect::new(
+                Point::new(f64::from(x), 20.),
+                Size::new(f64::from(w), f64::from(h)),
+            );
+            overlay.show_with_opacity(frame, LOOK, opacity);
+            assert_eq!(overlay.showing, Some((frame, LOOK, byte(opacity))));
+            let mut bounds = RECT::default();
+            // SAFETY: the overlay is live and bounds is a valid output pointer.
+            unsafe { GetWindowRect(overlay.window, &raw mut bounds) }.unwrap();
+            assert_eq!(
+                (bounds.left, bounds.top, bounds.right, bounds.bottom),
+                (x, 20, x + w, 20 + h)
+            );
+        }
+        overlay.show_with_opacity(Rect::ZERO, LOOK, 0.);
+        assert!(overlay.surface.is_none());
+        assert!(overlay.showing.is_none());
+    }
+
+    #[test]
+    #[ignore = "runs a visible resize benchmark on an isolated test desktop"]
+    fn benchmark_outline_resize() {
+        use std::time::Instant;
+
+        use ripple_core::geometry::{Point, Size};
+
+        let mut overlay = Overlay::new().unwrap();
+        let look = Look {
+            fill: 0.,
+            edge_width: 4.,
+            radius: 14.,
+            ..LOOK
+        };
+        let mut samples = Vec::with_capacity(240);
+        // Grow and shrink across allocation boundaries at two common tile sizes.
+        for width in [1280, 2560] {
+            samples.clear();
+            for n in 0_i32..260 {
+                let delta = (n % 40 - 20).abs();
+                let size = Size::new(f64::from(width - 9 * delta), f64::from(1400 - 3 * delta));
+                let frame = Rect::new(Point::new(4., 4.), size);
+                let start = Instant::now();
+                overlay.show(frame, look);
+                let elapsed = start.elapsed().as_micros();
+                assert_eq!(overlay.showing, Some((frame, look, 255)));
+                if n >= 20 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_unstable();
+            report_samples(width, &samples);
+        }
+        overlay.hide();
+        let before = gdi_objects();
+        for n in 0..32 {
+            overlay.show(
+                Rect::new(Point::ZERO, Size::new(256. + f64::from(n), 192.)),
+                look,
+            );
+            assert!(overlay.surface.is_some());
+            overlay.hide();
+        }
+        assert_eq!(gdi_objects(), before, "GDI resource count after hide");
+    }
+
+    fn gdi_objects() -> u32 {
+        use windows::Win32::System::Threading::{
+            GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources,
+        };
+        // SAFETY: returns the current process pseudo-handle.
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: read-only query on the current process.
+        unsafe { GetGuiResources(process, GR_GDIOBJECTS) }
+    }
+
+    #[expect(clippy::print_stdout, reason = "manual release benchmark output")]
+    fn report_samples(width: i32, samples: &[u128]) {
+        println!(
+            "width={width} n={} p50={}us p95={}us max={}us",
+            samples.len(),
+            samples[119],
+            samples[227],
+            samples[239]
+        );
+    }
+
+    #[test]
     fn an_overlay_shows_and_hides_without_taking_focus() {
         let mut overlay = Overlay::new().unwrap();
         let frame = Rect::new(
@@ -447,6 +488,12 @@ mod tests {
         );
         overlay.show(frame, LOOK);
         assert!(overlay.showing.is_some());
+        overlay.release_pixels();
+        assert!(overlay.surface.is_none());
+        assert!(overlay.showing.is_some());
+        overlay.show_with_opacity(frame, LOOK, 0.5);
+        assert!(overlay.surface.is_some());
+        assert_eq!(overlay.showing, Some((frame, LOOK, 128)));
         // Other tests open windows at the same time, so focus may move; never to the overlay.
         let own = crate::window::native_id(overlay.window);
         assert!(own.is_some());

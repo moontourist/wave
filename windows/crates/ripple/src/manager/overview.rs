@@ -126,6 +126,7 @@ impl Manager {
             tracing::warn!("couldn't open the overview");
             return;
         };
+        self.focus.cancel(&mut self.metrics);
         let zoom = self.zoom_duration().map(|duration| Zoom {
             kind: ZoomKind::Opening,
             focus_tile: selection.tile,
@@ -413,15 +414,11 @@ impl Manager {
     }
 
     /// Gives `native` focus, or in a dry run, says it would.
-    fn focus_native(&self, native: NativeId) {
+    fn focus_native(&mut self, native: NativeId) {
         if self.by_native.get(&native).is_some_and(|&id| !self.visible(id)) {
             return;
         }
-        if self.dry_run {
-            tracing::info!(?native, "would focus");
-        } else {
-            window::focus(native);
-        }
+        self.request_focus(native, false);
     }
 
     /// The overview's workspaces on `space`, laid out on its display.

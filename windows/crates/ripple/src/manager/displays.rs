@@ -116,14 +116,7 @@ impl Manager {
             self.metrics.switches += 1;
             self.relayout();
         }
-        if self.dry_run {
-            tracing::info!(?id, "would focus window");
-        } else {
-            window::focus(native);
-            if window::foreground() == Some(native) && !self.pending_verify.contains_key(&id) {
-                self.bring_pointer(native);
-            }
-        }
+        self.request_focus(native, true);
     }
 
     /// Resolves `selector` against the connected displays.
@@ -146,7 +139,7 @@ impl Manager {
     }
 
     /// Moves the pointer to the center of the selected display.
-    pub(super) fn move_mouse_to_display(&self, selector: &DisplaySelector) {
+    pub(super) fn move_mouse_to_display(&mut self, selector: &DisplaySelector) {
         let Some(index) = self.resolve(self.active_space(), selector, false) else {
             return;
         };
@@ -154,6 +147,7 @@ impl Manager {
             return;
         };
         let target = center(target_display.work_area);
+        self.focus.cancel(&mut self.metrics);
         if self.dry_run {
             tracing::info!(device = %target_display.device, ?target, "would move mouse to display");
         } else {
@@ -181,20 +175,9 @@ impl Manager {
             .and_then(|ws| self.store.workspace_windows(ws).into_iter().next())
             .and_then(|id| self.windows.get(&id).map(|managed| managed.native));
         if let Some(native) = candidate {
-            if self.dry_run {
-                tracing::info!(%device, ?native, "would focus display");
-            } else {
-                window::focus(native);
-                if window::foreground() == Some(native)
-                    && self
-                        .by_native
-                        .get(&native)
-                        .is_some_and(|id| !self.pending_verify.contains_key(id))
-                {
-                    self.bring_pointer(native);
-                }
-            }
+            self.request_focus(native, true);
         } else {
+            self.focus.cancel(&mut self.metrics);
             let target = center(area);
             if self.dry_run {
                 tracing::info!(%device, ?target, "would move mouse to empty display");

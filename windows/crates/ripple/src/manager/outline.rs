@@ -11,7 +11,7 @@ use ripple_core::window::NativeId;
 use ripple_win32::overlay::{Look, Overlay};
 use ripple_win32::window::{self, Border};
 
-use super::{Manager, border};
+use super::Manager;
 
 /// How round Windows 11 makes a window's corners, in points.
 const WINDOW_RADIUS: f64 = 8.0;
@@ -53,10 +53,24 @@ struct Track {
     overlay: Overlay,
 }
 
+impl Track {
+    fn draw(&mut self, frame: Rect, opacity: f64, metrics: &mut super::metrics::Metrics) {
+        let resizing = frame.size != self.frame.size && opacity > 0.;
+        self.frame = frame;
+        let started = resizing.then(Instant::now);
+        self.overlay.show_with_opacity(frame, self.look, opacity);
+        if let Some(start) = started {
+            metrics.outline_resize(start.elapsed());
+        }
+    }
+}
+
 /// Manages the active focus outline and any previously focused outlines currently fading out,
 /// pooling hidden Win32 overlay windows for reuse.
 #[derive(Debug, Default)]
 pub(super) struct OutlineState {
+    /// Resolved with the native border on state changes. Motion only needs live bounds.
+    pub(super) focus_color: Option<Border>,
     active: Option<Track>,
     fading_out: Vec<Track>,
     pool: Vec<Overlay>,
@@ -106,10 +120,10 @@ impl Manager {
 
     /// Updates the focus outline and any fading-out outlines. Returns `true` while any outline fade
     /// is still animating so the frame clock stays running.
-    pub(super) fn update_outline(&mut self) -> bool {
+    pub(super) fn update_outline(&mut self, foreground: impl FnOnce() -> Option<NativeId>) -> bool {
         let now = Instant::now();
         let duration = self.border_fade_duration();
-        let target = self.outline_target();
+        let target = self.outline_target(foreground);
 
         // Transition active outline when the focused window changes or disappears.
         match (&self.outlines.active, target) {
@@ -168,56 +182,70 @@ impl Manager {
         if let (Some(track), Some((_, frame, look, width))) =
             (self.outlines.active.as_mut(), target)
         {
-            track.frame = frame;
             track.look = look;
             track.width = width;
             let (opacity, done) = track.fade.at(now, duration);
-            track.overlay.show_with_opacity(frame, look, opacity);
-            if !done {
-                animating = true;
+            track.draw(frame, opacity, &mut self.metrics);
+            animating = !done;
+            if done && self.motion.is_none() && self.dragging.is_empty() {
+                track.overlay.release_pixels();
             }
         }
 
         // Step fading-out outlines, keeping each ring aligned with its window if it is sliding.
-        let fading_out = std::mem::take(&mut self.outlines.fading_out);
-        let mut remaining = Vec::with_capacity(fading_out.len());
-        for mut track in fading_out {
+        self.step_fading_outlines(now, duration);
+        animating || !self.outlines.fading_out.is_empty()
+    }
+
+    fn step_fading_outlines(&mut self, now: Instant, duration: Duration) {
+        let mut tracks = std::mem::take(&mut self.outlines.fading_out);
+        let mut index = 0;
+        while let Some(track) = tracks.get_mut(index) {
             let (opacity, done) = track.fade.at(now, duration);
-            if done || opacity <= 0.01 {
-                self.outlines.recycle(track.overlay);
-                continue;
+            if !done
+                && opacity > 0.01
+                && self.can_outline(track.native)
+                && let Some(live) = window::frame(track.native)
+            {
+                track.draw(grown(live, track.width), opacity, &mut self.metrics);
+                index += 1;
+            } else {
+                let retired = tracks.swap_remove(index);
+                self.outlines.recycle(retired.overlay);
             }
-            if let Some(live) = window::frame(track.native) {
-                track.frame = grown(live, track.width);
-            }
-            track.overlay.show_with_opacity(track.frame, track.look, opacity);
-            remaining.push(track);
-            animating = true;
         }
-        self.outlines.fading_out = remaining;
-        animating
+        self.outlines.fading_out = tracks;
+    }
+
+    fn can_outline(&self, native: NativeId) -> bool {
+        let Some(&id) = self.by_native.get(&native) else {
+            return false;
+        };
+        self.windows.get(&id).is_some_and(|managed| {
+            !self.inactive.contains(&managed.space)
+                && !self.fullscreen.contains(&native)
+                && self.engine.workspaces().is_window_in_active_workspace(
+                    &self.store,
+                    managed.space,
+                    id,
+                )
+        })
     }
 
     /// Where the outline goes and how it looks, or `None` when there's none to show.
-    fn outline_target(&self) -> Option<(NativeId, Rect, Look, f64)> {
+    fn outline_target(
+        &self,
+        foreground: impl FnOnce() -> Option<NativeId>,
+    ) -> Option<(NativeId, Rect, Look, f64)> {
         let settings = &self.config.settings.ui.borders;
         if !settings.enabled || settings.width <= 1.0 || self.dry_run || self.overview.is_some() {
             return None;
         }
-        let native = window::foreground()?;
-        let &id = self.by_native.get(&native)?;
-        let managed = self.windows.get(&id)?;
-        if self.inactive.contains(&managed.space)
-            || self.fullscreen.contains(&native)
-            || !self.engine.workspaces().is_window_in_active_workspace(
-                &self.store,
-                managed.space,
-                id,
-            )
-        {
+        let native = foreground()?;
+        if !self.can_outline(native) {
             return None;
         }
-        let Border::Color(red, green, blue) = border(settings, true, window::accent_color()) else {
+        let Border::Color(red, green, blue) = self.outlines.focus_color? else {
             return None;
         };
         let frame = window::frame(native)?;

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 pub use wave_motion::SPRING_SETTLE;
 use wave_motion::{SpringSample, Timeline};
 
-use crate::common::collections::{HashMap, HashSet};
+use crate::common::collections::HashMap;
 use crate::common::config::AnimationEasing;
 use crate::geometry::{Point, Rect, Size};
 use crate::window::WindowId;
@@ -273,8 +273,8 @@ pub struct Motion {
     duration: Duration,
     easing: AnimationEasing,
     transitions: Vec<Transition>,
-    /// Windows this motion decides, moving or not; an interrupted motion's other windows carry on.
-    handled: HashSet<WindowId>,
+    /// A slot for each moving window. An explicit None stops that window on interruption.
+    slots: HashMap<WindowId, Option<usize>>,
 }
 
 impl Motion {
@@ -288,7 +288,7 @@ impl Motion {
             duration: Duration::try_from_secs_f64(duration).unwrap_or_default(),
             easing,
             transitions: Vec::new(),
-            handled: HashSet::default(),
+            slots: HashMap::default(),
         }
     }
 
@@ -305,7 +305,7 @@ impl Motion {
         to: Rect,
         interval: Duration,
     ) {
-        self.transitions.push(Transition {
+        self.insert(Transition {
             interval,
             window,
             from,
@@ -314,12 +314,28 @@ impl Motion {
             velocity: Velocity::default(),
             timeline: None,
         });
-        self.mark_handled(window);
+    }
+
+    fn insert(&mut self, transition: Transition) {
+        let slot = self.slots.entry(transition.window).or_default();
+        if let Some(existing) = slot.and_then(|index| self.transitions.get_mut(index)) {
+            *existing = transition;
+        } else {
+            *slot = Some(self.transitions.len());
+            self.transitions.push(transition);
+        }
     }
 
     /// Says this motion decides `window` even though it doesn't move it, so an interrupted
     /// motion's transition for it stops instead of carrying on.
-    pub fn mark_handled(&mut self, window: WindowId) { self.handled.insert(window); }
+    pub fn mark_handled(&mut self, window: WindowId) { self.slots.entry(window).or_default(); }
+
+    /// Looks up a moving window without scanning the other transitions.
+    #[must_use]
+    pub fn active_transition(&self, window: WindowId) -> Option<&Transition> {
+        let index = (*self.slots.get(&window)?)?;
+        self.transitions.get(index).filter(|t| !t.complete())
+    }
 
     /// The windows moving.
     #[must_use]
@@ -408,15 +424,23 @@ impl Motion {
     /// Preserves timing for unchanged windows and velocity for retargeted ones.
     #[must_use]
     pub fn interrupt(self, mut next: Self, now: Instant) -> Self {
+        // An unrelated layout can leave all windows on their original deadlines.
+        // Keep both allocations when there is nothing to replace or retire.
+        if next.slots.is_empty() && self.transitions.iter().all(|t| !t.complete()) {
+            next.transitions = self.transitions;
+            next.slots = self.slots;
+            return next;
+        }
         next.start(now);
-        let mut incoming: HashMap<_, _> =
-            next.transitions.iter_mut().map(|t| (t.window, t)).collect();
-        let mut carried = Vec::new();
         for old in self.transitions {
             if old.complete() {
                 continue;
             }
-            if let Some(t) = incoming.remove(&old.window) {
+            let Some(slot) = next.slots.get(&old.window) else {
+                next.insert(old);
+                continue;
+            };
+            if let Some(t) = slot.and_then(|index| next.transitions.get_mut(index)) {
                 if t.to == old.to {
                     *t = old;
                     continue;
@@ -429,11 +453,8 @@ impl Motion {
                     size_start: old.velocity.size_now,
                     size_now: old.velocity.size_now,
                 };
-            } else if !next.handled.contains(&old.window) {
-                carried.push(old);
             }
         }
-        next.transitions.extend(carried);
         next
     }
 }
@@ -795,6 +816,46 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_motion_reuses_storage_and_replacement_keeps_one_slot_per_window() {
+        let start = Instant::now();
+        let make = || Motion::new(240., 0.22, AnimationEasing::Spring);
+        let from = rect(0., 0., 200., 300.);
+        let to = rect(150., 0., 350., 300.);
+        let mut motion = make();
+        for n in 1..=64 {
+            motion.add(window(n), from, to);
+        }
+        motion.start(start);
+        let frames = motion.transitions().as_ptr();
+        let now = start + Duration::from_millis(5);
+        let _ = motion.tick(now, Duration::ZERO);
+        motion = motion.interrupt(make(), now);
+        assert_eq!(motion.transitions().as_ptr(), frames);
+
+        let mut next = make();
+        next.mark_handled(window(2));
+        next.add(window(1), to, from);
+        next.mark_handled(window(1));
+        next.add(window(3), to, from);
+        next.add(window(3), to, rect(10., 0., 200., 300.));
+        motion = motion.interrupt(next, now);
+        assert_eq!(motion.transitions().len(), 63);
+        assert!(motion.active_transition(window(2)).is_none());
+        assert_eq!(motion.active_transition(window(1)).unwrap().to(), from);
+        assert_eq!(motion.active_transition(window(3)).unwrap().to().origin.x, 10.);
+        for t in motion.transitions() {
+            assert_eq!(motion.active_transition(t.window()), Some(t));
+        }
+        let tick = motion.tick(start + Duration::from_millis(230), Duration::ZERO);
+        assert_eq!(tick.frames.len(), 63);
+        assert!(tick.frames.iter().all(|frame| frame.landed));
+        assert!(motion.active_transition(window(64)).is_none());
+        let retired = motion.interrupt(make(), start + Duration::from_millis(235));
+        assert_eq!(retired.transitions(), []);
+        assert!(retired.slots.is_empty());
+    }
+
+    #[test]
     fn split_edges_stay_together_across_unrelated_relayouts() {
         for (fps, duration) in [(100.0, 0.3), (240.0, 0.22)] {
             let start = Instant::now();
@@ -823,6 +884,57 @@ mod tests {
                 }
                 if n % 12 == 0 && n <= 48 {
                     motion = motion.interrupt(make(), start + at);
+                }
+            }
+            assert!(motion.is_complete());
+        }
+    }
+
+    #[test]
+    fn split_reversals_keep_the_divider_together_and_land_after_the_last_command() {
+        for hz in [60, 120, 240] {
+            let fps = f64::from(hz);
+            let start = Instant::now();
+            let split = |from: f64, to: f64| {
+                let mut motion = Motion::new(fps, 0.22, AnimationEasing::Spring);
+                let left = |x| rect(-2000., 0., x, 800.);
+                let right = |x| rect(x - 2000., 0., 2000. - x, 800.);
+                motion.add(window(1), left(from), left(to));
+                motion.add(window(2), right(from), right(to));
+                motion
+            };
+            let mut motion = split(1200., 800.);
+            motion.start(start);
+            let mut reversals = 0;
+            for tick in 1..=hz {
+                let elapsed = f64::from(tick) / fps;
+                let now = start + Duration::from_secs_f64(elapsed);
+                let sample = motion.tick(now, Duration::from_secs_f64(0.5 / fps));
+                let pair = motion.transitions();
+                let left = pair[0].frame().round();
+                let right = pair[1].frame().round();
+                assert!(
+                    (left.max().x - right.origin.x).abs() <= 1.,
+                    "{hz} Hz tick {tick}"
+                );
+                if sample.next.is_none() {
+                    assert_eq!(reversals, 4);
+                    assert!((0.42..=0.42 + 1. / fps).contains(&elapsed));
+                    assert_eq!(left, rect(-2000., 0., 800., 800.));
+                    assert_eq!(right, rect(-1200., 0., 1200., 800.));
+                    break;
+                }
+                // Change direction every 50 ms, using the old targets as stale origins.
+                if tick % (hz / 20) == 0 && reversals < 4 {
+                    let next = if reversals % 2 == 0 {
+                        split(800., 1200.)
+                    } else {
+                        split(1200., 800.)
+                    };
+                    motion = motion.interrupt(next, now);
+                    assert_eq!(motion.transitions()[0].frame().round(), left);
+                    assert_eq!(motion.transitions()[1].frame().round(), right);
+                    reversals += 1;
                 }
             }
             assert!(motion.is_complete());

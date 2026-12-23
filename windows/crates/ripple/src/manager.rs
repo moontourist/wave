@@ -32,6 +32,7 @@ use ripple_win32::window::{self, Border};
 use crate::{hotkeys, rescue, settings};
 
 mod displays;
+mod focus;
 mod metrics;
 mod outline;
 mod overview;
@@ -119,6 +120,7 @@ pub(crate) struct Manager {
     motion: Option<Motion>,
     tick: ripple_core::motion::Tick,
     metrics: metrics::Metrics,
+    focus: focus::Focus,
     /// Ticks once per frame while something moves.
     clock: Option<FrameClock>,
     /// The border each window was last given, so only changes reach Windows.
@@ -180,6 +182,7 @@ impl Manager {
             motion: None,
             tick: ripple_core::motion::Tick::default(),
             metrics: metrics::Metrics::default(),
+            focus: focus::Focus::default(),
             clock: None,
             fullscreen: HashSet::default(),
             borders: HashMap::default(),
@@ -253,7 +256,7 @@ impl Manager {
     /// The pointer crossed into a window: with focus follows mouse on, focus it, unless the
     /// disable key is held, or the focused window isn't one ripple manages, such as a menu or a
     /// dialog it would be rude to take focus from.
-    fn pointer_over(&self, native: NativeId) {
+    fn pointer_over(&mut self, native: NativeId) {
         let settings = &self.config.settings;
         if !settings.focus_follows_mouse
             || !self.by_native.get(&native).is_some_and(|&id| self.visible(id))
@@ -269,38 +272,7 @@ impl Manager {
         {
             return;
         }
-        if self.dry_run {
-            tracing::info!(?native, "would focus, under the pointer");
-        } else {
-            window::focus(native);
-        }
-    }
-
-    /// With mouse follows focus on, moves the pointer into a window ripple just focused, unless
-    /// it's already there.
-    fn bring_pointer(&self, native: NativeId) {
-        if !self.config.settings.mouse_follows_focus {
-            return;
-        }
-        let (Some(frame), Some(cursor)) = (window::frame(native), window::cursor()) else {
-            return;
-        };
-        let inside = cursor.x >= frame.origin.x
-            && cursor.x < frame.origin.x + frame.size.width
-            && cursor.y >= frame.origin.y
-            && cursor.y < frame.origin.y + frame.size.height;
-        if inside {
-            return;
-        }
-        let center = ripple_core::geometry::Point::new(
-            frame.origin.x + frame.size.width / 2.0,
-            frame.origin.y + frame.size.height / 2.0,
-        );
-        if self.dry_run {
-            tracing::info!(?native, ?center, "would move the pointer");
-        } else {
-            window::move_cursor(center);
-        }
+        self.request_focus(native, false);
     }
 
     /// Switches to a reloaded config, keeping every window where it is.
@@ -310,6 +282,12 @@ impl Manager {
     /// Why the engine refused the config's workspaces; the running config stays.
     pub(crate) fn reload(&mut self, config: Config) -> Result<(), String> {
         self.engine.apply_config(&self.store, &config)?;
+        self.focus.cancel(&mut self.metrics);
+        if self.config.settings.animation_fps.to_bits() == config.settings.animation_fps.to_bits() {
+            self.metrics.cancel_all();
+        } else {
+            self.metrics.reset_display_history();
+        }
         self.config = config;
         // If the reloaded config dropped the current binding mode, return to default.
         if self.binding_mode != "default"
@@ -346,6 +324,12 @@ impl Manager {
         if fps > 0. { fps } else { self.wake_rate() }
     }
 
+    fn display_fps(&self, refresh: f64) -> f64 {
+        let rate = slowest_refresh([refresh]);
+        let cap = self.config.settings.animation_fps;
+        if cap > 0. { cap.min(rate) } else { rate }
+    }
+
     /// Places the frames due now, and stops the clock once the motion is done.
     pub(crate) fn frame(&mut self) {
         let now = Instant::now();
@@ -360,6 +344,7 @@ impl Manager {
             self.tick = tick;
         }
         self.verify_landings(now);
+        self.finish_focus(now);
         self.fade_borders();
         let had_overview = self.overview.is_some();
         let zooming = self.step_overview();
@@ -369,7 +354,7 @@ impl Manager {
         }
         let previewing = self.update_drop_preview();
         // The outline follows its window as it moves, and fades in/out smoothly on focus changes.
-        let outline_fading = self.update_outline();
+        let outline_fading = self.update_outline(window::foreground);
         let dragging = !self.dragging.is_empty();
         if let Some(clock) = &self.clock {
             let continuous = self.motion.is_some()
@@ -381,10 +366,14 @@ impl Manager {
             let next_check = if continuous {
                 None
             } else {
-                self.pending_verify.values().map(|&(_, due)| due).min()
+                self.pending_verify
+                    .values()
+                    .map(|&(_, due)| due)
+                    .chain(self.focus.deadline())
+                    .min()
             };
-            if let Some(delay) = clock.finish_frame(now, continuous, next_check) {
-                self.metrics.queue_delay(delay);
+            if let Some(timing) = clock.finish_frame_with_timing(now, continuous, next_check) {
+                self.metrics.wake(timing);
             }
         }
         self.metrics.frame(now);
@@ -411,51 +400,33 @@ impl Manager {
                 || self.inactive.contains(&managed.space)
                 || self.last_targets.get(&id) != Some(&target)
                 || !self.visible(id)
-                || self.is_animating(id)
+                || self.active_transition(id).is_some()
             {
                 continue;
             }
-            self.metrics.checks += 1;
-            if window::frame(managed.native)
+            let correction = window::frame(managed.native)
                 .is_some_and(|current| !current.is_within(TOLERANCE, target))
-                && !window::is_fullscreen(managed.native)
-            {
-                self.metrics.corrections += 1;
-                if !self
+                && !window::is_fullscreen(managed.native);
+            self.metrics.landing(id, managed.space, correction);
+            if correction
+                && !self
                     .metrics
                     .submit(true, || window::place_managed(managed.native, target, true))
-                {
-                    self.last_targets.remove(&id);
-                }
+            {
+                self.last_targets.remove(&id);
             }
         }
     }
 
-    /// Whether `id` is currently moving in an active [`Motion`].
-    fn is_animating(&self, id: WindowId) -> bool {
-        self.motion
-            .as_ref()
-            .filter(|motion| !motion.is_complete())
-            .is_some_and(|motion| {
-                motion.transitions().iter().any(|t| !t.complete() && t.window() == id)
-            })
-    }
-
-    /// Returns the active [`Motion`] target for `id`, if it is currently moving.
-    fn animating_target(&self, id: WindowId) -> Option<Rect> {
-        self.motion.as_ref().filter(|motion| !motion.is_complete()).and_then(|motion| {
-            motion
-                .transitions()
-                .iter()
-                .find(|t| !t.complete() && t.window() == id)
-                .map(ripple_core::motion::Transition::to)
-        })
+    fn active_transition(&self, id: WindowId) -> Option<&ripple_core::motion::Transition> {
+        self.motion.as_ref()?.active_transition(id)
     }
 
     /// Cancels any active motion for `id` without moving other animating windows (used when the
     /// user grabs a window mid-flight).
     fn cancel_motion_for(&mut self, id: WindowId) {
         self.pending_verify.remove(&id);
+        self.metrics.cancel(id);
         let Some(running) = self.motion.take().filter(|running| !running.is_complete()) else {
             return;
         };
@@ -511,11 +482,17 @@ impl Manager {
             if !frame.landed && self.last_targets.get(&frame.window) == Some(&target) {
                 continue;
             }
-            if !self.metrics.submit(frame.set_size, || {
-                window::place_managed(managed.native, target, frame.set_size)
-            }) {
+            let Some((bounds, at)) = self.metrics.submit_with_sample(frame.set_size, || {
+                window::place_managed_observed(managed.native, target, frame.set_size)
+            }) else {
+                self.metrics.cancel(frame.window);
                 self.last_targets.remove(&frame.window);
                 continue;
+            };
+            if verify {
+                self.metrics.observe(frame.window, managed.space, at, bounds, frame.landed);
+            } else {
+                self.metrics.cancel(frame.window);
             }
             self.last_targets.insert(frame.window, target);
             if frame.landed && verify {
@@ -541,16 +518,15 @@ impl Manager {
                 .windows
                 .get(&id)
                 .and_then(|managed| self.display_on(managed.space))
-                .map_or(60., |display| slowest_refresh([display.refresh]));
-            let fps = if settings.animation_fps > 0. {
-                settings.animation_fps.min(rate)
-            } else {
-                rate
-            };
+                .map_or(60., |display| display.refresh);
+            let fps = self.display_fps(rate);
             next.add_with_interval(id, from, to, Duration::from_secs_f64(fps.recip()));
         }
         for &id in handled {
-            next.mark_handled(id);
+            if self.active_transition(id).is_some() {
+                next.mark_handled(id);
+            }
+            self.metrics.cancel(id);
         }
         let now = Instant::now();
         let next =
@@ -615,6 +591,7 @@ impl Manager {
             self.relayout();
         } else {
             self.inactive.insert(space);
+            self.focus.cancel(&mut self.metrics);
             let ids: Vec<_> = self
                 .windows
                 .iter()
@@ -718,8 +695,10 @@ impl Manager {
     /// Catches up with monitors that came, went or moved. Windows left on a monitor that's gone
     /// were moved by Windows to one still here, so they're managed again where they are now.
     fn displays_changed(&mut self) {
+        self.focus.cancel(&mut self.metrics);
         // Recompute deadlines and destinations after a mode change or monitor removal.
         self.motion = None;
+        self.metrics.reset_display_history();
         self.pending_verify.clear();
         self.last_targets.clear();
         self.clock = None;
@@ -783,6 +762,9 @@ impl Manager {
 
     /// Stops managing a window. Returns whether it was managed.
     pub(super) fn release(&mut self, native: NativeId) -> bool {
+        if self.focus.target() == Some(native) {
+            self.focus.cancel(&mut self.metrics);
+        }
         self.unpaint(native);
         let Some(id) = self.by_native.remove(&native) else {
             return false;
@@ -861,26 +843,25 @@ impl Manager {
 
     /// Colors each managed window's border for whether it has focus, as the config says.
     pub(super) fn paint_borders(&mut self) {
-        let outline_fading = self.update_outline();
         if self.dry_run {
             return;
         }
-        let settings = &self.config.settings.ui.borders;
+        let (active, inactive) =
+            border_palette(&self.config.settings.ui.borders, window::accent_color);
+        self.outlines.focus_color = Some(active);
         let focused = window::foreground();
-        let accent = window::accent_color();
-        let wanted: Vec<(NativeId, Border)> = self
-            .windows
-            .values()
-            .map(|managed| {
-                let has_focus = focused == Some(managed.native);
-                (managed.native, border(settings, has_focus, accent))
-            })
-            .collect();
+        let outline_fading = self.update_outline(|| focused);
         let duration = self.border_fade_duration();
         let fade = !duration.is_zero();
         let now = Instant::now();
         let mut fading = outline_fading;
-        for (native, wanted) in wanted {
+        for managed in self.windows.values() {
+            let native = managed.native;
+            let wanted = if focused == Some(native) {
+                active
+            } else {
+                inactive
+            };
             // A window never painted that should look as Windows draws it is left untouched.
             let last = self.borders.get(&native).copied().unwrap_or(Border::Default);
             if last == wanted {
@@ -1038,10 +1019,14 @@ impl Manager {
                 let admitted = self.admit(native);
                 let current = window::foreground() == Some(native);
                 self.metrics.stale_focus += u64::from(!current);
+                if current {
+                    self.confirm_focus(Instant::now(), Some(native));
+                }
                 let focus_changed = current && self.focused(native);
                 admitted || focus_changed
             }
             Event::MoveSizeStarted(native) => {
+                self.focus.cancel(&mut self.metrics);
                 if let Some(&id) = self.by_native.get(&native) {
                     self.cancel_motion_for(id);
                 }
@@ -1113,7 +1098,7 @@ impl Manager {
                 return self.run_reactor(command);
             }
             WmCommand::ReactorCommand(Command::Metrics(command)) => {
-                tracing::info!(?command, metrics=%self.metrics.snapshot());
+                tracing::info!(?command, metrics=%self.metrics_snapshot());
             }
         }
         Flow::Continue
@@ -1207,7 +1192,9 @@ impl Manager {
                         Ok(report) => {
                             tracing::info!(path = %path.display(), summary = %report.summary(), "restored layout");
                             self.sync_window_spaces();
+                            self.focus.cancel(&mut self.metrics);
                             self.motion = None;
+                            self.metrics.cancel_all();
                             self.last_targets.clear();
                             self.pending_verify.clear();
                             self.relayout();
@@ -1333,21 +1320,13 @@ impl Manager {
                 .and_then(|native| self.by_native.get(&native))
                 .is_some_and(|&id| !self.visible(id))
         {
+            self.focus.cancel(&mut self.metrics);
             window::focus_desktop();
         }
         if let Some(id) = fallback_focus.filter(|&id| self.visible(id))
             && let Some(managed) = self.windows.get(&id)
         {
-            if self.dry_run {
-                tracing::info!(?id, "would focus");
-            } else {
-                window::focus(managed.native);
-            }
-            if window::foreground() == Some(managed.native)
-                && !self.pending_verify.contains_key(&id)
-            {
-                self.bring_pointer(managed.native);
-            }
+            self.request_focus(managed.native, true);
         }
         self.paint_borders();
     }
@@ -1424,21 +1403,28 @@ impl Manager {
         self.update_stack_bars();
     }
 
-    /// Returns true if the observed frame can safely satisfy this request.
-    /// Asynchronous placement can leave an earlier hide or restore queued after the read.
+    /// Windows can report the old bounds while a resize, hide or restore is still queued.
     fn prepare_placement(
         &mut self,
         id: WindowId,
         shown: bool,
         current: Option<Rect>,
         target: Rect,
-    ) -> bool {
+    ) -> Placement {
         let was_hidden = self.placed_directly.get(&id) == Some(&Direct::Hidden);
         let visibility_changed = shown == was_hidden;
         if visibility_changed {
+            if !shown
+                && self
+                    .focus
+                    .target()
+                    .is_some_and(|native| self.by_native.get(&native) == Some(&id))
+            {
+                self.focus.cancel(&mut self.metrics);
+            }
             self.pending_verify.remove(&id);
             self.last_targets.remove(&id);
-            return false;
+            return Placement::Now;
         }
         // A focus notification can request a second layout before the restore is delivered.
         // Keep the direct write and its correction instead of animating in from off-screen.
@@ -1448,19 +1434,33 @@ impl Manager {
                 .get(&id)
                 .is_some_and(|(pending, _)| pending.is_within(TOLERANCE, target))
         {
-            return true;
+            return Placement::Keep;
+        }
+        let superseded = self.pending_verify.remove(&id).is_some();
+        // A slow app can still show the original tile when a split reverses. Keep both
+        // halves on the same timeline. Motion::interrupt carries the sampled velocity.
+        if shown && let Some(active) = self.active_transition(id) {
+            return Placement::From(active.frame());
         }
         if current.is_some_and(|frame| frame.is_within(TOLERANCE, target)) {
+            // A final write can still undo the reversal. Queue its replacement immediately.
+            if superseded {
+                return Placement::Now;
+            }
             self.last_targets.insert(id, target);
             if shown {
                 self.placed_directly.remove(&id);
             }
-            return true;
+            return Placement::Keep;
         }
-        if self.last_targets.get(&id) != Some(&target) {
-            self.pending_verify.remove(&id);
+        // Leave apps that clamp their size alone until their layout target changes.
+        if !superseded
+            && self.last_targets.get(&id).is_some_and(|last| last.is_within(TOLERANCE, target))
+            && !self.placed_directly.contains_key(&id)
+        {
+            return Placement::Keep;
         }
-        false
+        current.map_or(Placement::Now, Placement::From)
     }
 
     /// Decides whether `id` should continue gliding, stay put, start moving, or snap to `target`.
@@ -1485,7 +1485,7 @@ impl Manager {
         if animate
             && shown
             && !self.placed_directly.contains_key(&id)
-            && self.animating_target(id).is_some_and(|to| to.is_within(TOLERANCE, target))
+            && self.active_transition(id).is_some_and(|t| t.to().is_within(TOLERANCE, target))
         {
             return;
         }
@@ -1494,17 +1494,8 @@ impl Manager {
             return;
         }
         let current = window::frame(native);
-        if self.prepare_placement(id, shown, current, target) {
-            return;
-        }
-        // If this window already finished moving to this exact target and clamped or
-        // refused the size (apps with fixed min sizes or grid steps), leave it alone
-        // until its target changes instead of re-animating it on unrelated relayouts.
-        if !self.is_animating(id)
-            && !self.pending_verify.contains_key(&id)
-            && self.last_targets.get(&id).is_some_and(|last| last.is_within(TOLERANCE, target))
-            && !self.placed_directly.contains_key(&id)
-        {
+        let placement = self.prepare_placement(id, shown, current, target);
+        if placement == Placement::Keep {
             return;
         }
         // A video or game gone full screen keeps the screen until it leaves.
@@ -1519,11 +1510,11 @@ impl Manager {
         let arrival = arrive(&mut self.placed_directly, id, shown);
         if animate
             && arrival == Arrival::Moving
-            && let Some(current) = current
+            && let Placement::From(from) = placement
         {
             self.last_targets.remove(&id);
             self.pending_verify.remove(&id);
-            moves.push((id, current, target));
+            moves.push((id, from, target));
             return;
         }
         // With open and close motion on, a new window grows into its tile from a little
@@ -1577,6 +1568,14 @@ impl Manager {
         let moved = rescue::rescue(self.windows.values().map(|managed| managed.native));
         tracing::info!(moved, "brought parked windows back");
     }
+}
+
+/// A layout decision before window visibility and animation preferences are applied.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Placement {
+    Keep,
+    Now,
+    From(Rect),
 }
 
 /// Why a window is waiting to go straight to its next place.
@@ -1694,6 +1693,17 @@ impl Fade {
     }
 }
 
+/// Resolve both colors once per repaint. The inactive system border is owned by DWM.
+fn border_palette(
+    settings: &BorderSettings,
+    accent: impl FnOnce() -> Option<(u8, u8, u8)>,
+) -> (Border, Border) {
+    let color = (settings.enabled && settings.active_color == SYSTEM_COLOR)
+        .then(accent)
+        .flatten();
+    (border(settings, true, color), border(settings, false, None))
+}
+
 /// The border a window gets: the focused color or the other one, the accent color for `system`
 /// when focused and Windows' own otherwise, none for unfocused windows when `inactive` is off,
 /// and Windows' own everywhere when borders are off. DWM borders have no alpha, so a color with
@@ -1775,6 +1785,43 @@ mod tests {
         assert_eq!(continued.transitions().len(), 1);
         assert_eq!(continued.transitions()[0].window(), wid);
         assert_eq!(continued.transitions()[0].to(), to);
+    }
+
+    #[test]
+    fn display_rate_respects_both_the_monitor_and_configured_limit() {
+        let mut manager = Manager::new(Config::default(), PathBuf::new(), true);
+        manager.config.settings.animation_fps = 0.;
+        assert!((manager.display_fps(0.) - 60.).abs() < f64::EPSILON);
+        assert!((manager.display_fps(240.) - 240.).abs() < f64::EPSILON);
+        manager.config.settings.animation_fps = 100.;
+        assert!((manager.display_fps(60.) - 60.).abs() < f64::EPSILON);
+        assert!((manager.display_fps(240.) - 100.).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn palette_only_reads_the_accent_for_an_enabled_system_border() {
+        let mut settings = BorderSettings {
+            enabled: true,
+            inactive: true,
+            active_color: "#123456".to_owned(),
+            inactive_color: SYSTEM_COLOR.to_owned(),
+            ..BorderSettings::default()
+        };
+        let unexpected = || panic!("unnecessary accent lookup");
+        assert_eq!(
+            border_palette(&settings, unexpected),
+            (Border::Color(0x12, 0x34, 0x56), Border::Default)
+        );
+        settings.active_color = SYSTEM_COLOR.to_owned();
+        assert_eq!(
+            border_palette(&settings, || Some((1, 2, 3))),
+            (Border::Color(1, 2, 3), Border::Default)
+        );
+        settings.enabled = false;
+        assert_eq!(
+            border_palette(&settings, unexpected),
+            (Border::Default, Border::Default)
+        );
     }
 
     #[test]
@@ -1938,6 +1985,84 @@ mod tests {
     }
 
     #[test]
+    fn reversal_supersedes_a_final_write_that_windows_has_not_applied_yet() {
+        let mut manager = Manager::new(Config::default(), PathBuf::new(), true);
+        let id = WindowId::try_new(7, 6).unwrap();
+        let original = Rect::new(Point::ZERO, ripple_core::geometry::Size::new(800., 600.));
+        let queued = Rect::new(Point::ZERO, ripple_core::geometry::Size::new(1200., 600.));
+        manager.last_targets.insert(id, queued);
+        manager
+            .pending_verify
+            .insert(id, (queued, Instant::now() + Duration::from_millis(80)));
+
+        // The readback still matches the original tile. The queued resize can arrive later.
+        assert_eq!(
+            manager.prepare_placement(id, true, Some(original), original),
+            Placement::Now
+        );
+        assert!(!manager.pending_verify.contains_key(&id));
+        assert_eq!(manager.last_targets.get(&id), Some(&queued));
+    }
+
+    #[test]
+    fn a_slow_half_of_a_split_still_reverses_with_its_neighbor() {
+        let mut manager = Manager::new(Config::default(), PathBuf::new(), true);
+        let left = WindowId::try_new(7, 1).unwrap();
+        let right = WindowId::try_new(8, 1).unwrap();
+        let tile =
+            |x, width| Rect::new(Point::new(x, 0.), ripple_core::geometry::Size::new(width, 800.));
+        let original = [tile(0., 1200.), tile(1200., 800.)];
+        let mut motion = Motion::new(120., 0.22, AnimationEasing::Spring);
+        motion.add(left, original[0], tile(0., 800.));
+        motion.add(right, original[1], tile(800., 1200.));
+        let start = Instant::now();
+        motion.start(start);
+        for n in 1..=6 {
+            let tick = motion.tick(
+                start + Duration::from_secs_f64(f64::from(n) / 120.),
+                Duration::ZERO,
+            );
+            for frame in tick.frames {
+                manager.last_targets.insert(frame.window, frame.frame.round());
+            }
+        }
+        manager.motion = Some(motion);
+        let fast = manager.last_targets[&right];
+        assert_ne!(manager.last_targets[&left], original[0]);
+        let Placement::From(slow_start) =
+            manager.prepare_placement(left, true, Some(original[0]), original[0])
+        else {
+            panic!("the slow window must take part in the reversal");
+        };
+        let Placement::From(fast_start) =
+            manager.prepare_placement(right, true, Some(fast), original[1])
+        else {
+            panic!("the fast window must take part in the reversal");
+        };
+        assert_eq!(slow_start.round(), manager.last_targets[&left]);
+        assert_eq!(fast_start.round(), fast);
+        assert_eq!(slow_start.round().max().x, fast_start.round().origin.x);
+    }
+
+    #[test]
+    fn repeated_layout_does_not_retry_a_clamped_tile_after_verification() {
+        let mut manager = Manager::new(Config::default(), PathBuf::new(), true);
+        let id = WindowId::try_new(7, 6).unwrap();
+        let clamped = Rect::new(Point::ZERO, ripple_core::geometry::Size::new(950., 600.));
+        let tile = Rect::new(Point::ZERO, ripple_core::geometry::Size::new(800., 600.));
+        manager.last_targets.insert(id, tile);
+        assert_eq!(
+            manager.prepare_placement(id, true, Some(clamped), tile),
+            Placement::Keep
+        );
+        let next = Rect::new(Point::ZERO, ripple_core::geometry::Size::new(1100., 600.));
+        assert_eq!(
+            manager.prepare_placement(id, true, Some(clamped), next),
+            Placement::From(clamped)
+        );
+    }
+
+    #[test]
     fn rapid_workspace_return_overrides_an_undelivered_hide() {
         let mut manager = Manager::new(Config::default(), PathBuf::new(), true);
         let id = WindowId::try_new(7, 5).unwrap();
@@ -1945,19 +2070,34 @@ mod tests {
         let parked = Rect::new(Point::new(1919., 1079.), tile.size);
         manager.last_targets.insert(id, tile);
         manager.pending_verify.insert(id, (tile, Instant::now()));
-        assert!(!manager.prepare_placement(id, false, Some(tile), parked));
+        assert_eq!(
+            manager.prepare_placement(id, false, Some(tile), parked),
+            Placement::Now
+        );
         assert!(manager.pending_verify.is_empty());
         assert_eq!(arrive(&mut manager.placed_directly, id, false), Arrival::AtOnce);
         manager.last_targets.insert(id, parked);
         // Windows still reports the old visible rectangle. A fresh restore is required.
-        assert!(!manager.prepare_placement(id, true, Some(tile), tile));
+        assert_eq!(
+            manager.prepare_placement(id, true, Some(tile), tile),
+            Placement::Now
+        );
         assert_eq!(arrive(&mut manager.placed_directly, id, true), Arrival::AtOnce);
         manager.last_targets.insert(id, tile);
         manager.pending_verify.insert(id, (tile, Instant::now()));
-        assert!(manager.prepare_placement(id, true, Some(parked), tile));
-        assert!(manager.prepare_placement(id, true, Some(tile), tile));
+        assert_eq!(
+            manager.prepare_placement(id, true, Some(parked), tile),
+            Placement::Keep
+        );
+        assert_eq!(
+            manager.prepare_placement(id, true, Some(tile), tile),
+            Placement::Keep
+        );
         // The same race in reverse must not leave the tile visible after switching away.
-        assert!(!manager.prepare_placement(id, false, Some(parked), parked));
+        assert_eq!(
+            manager.prepare_placement(id, false, Some(parked), parked),
+            Placement::Now
+        );
     }
 
     #[test]
