@@ -164,7 +164,7 @@ fn write(dc: HDC, text: &str, rect: RECT, color: (u8, u8, u8), format: DRAW_TEXT
 /// windows are the compositor's, drawn over this.
 fn draw(dc: HDC, area: RECT, picture: &Picture, origin: (i32, i32)) {
     let point = |points: f64| px(points * picture.scale).max(1);
-    fill(dc, area, theme::BG);
+    fill(dc, area, theme::colors().bg);
     // SAFETY: takes no pointers.
     let _ = unsafe { SetBkMode(dc, TRANSPARENT) };
     // SAFETY: the face name is a static string.
@@ -196,19 +196,25 @@ fn draw(dc: HDC, area: RECT, picture: &Picture, origin: (i32, i32)) {
             ..rect
         };
         let (text, edge) = if panel.active {
-            (theme::TITLE, theme::TITLE)
+            (theme::colors().title, theme::colors().title)
         } else {
-            (theme::DIM, theme::LINE)
+            (theme::colors().muted, theme::colors().line)
         };
         write(dc, &panel.label, label, text, DT_LEFT | DT_VCENTER);
-        fill(dc, rect, theme::SUNKEN);
+        fill(dc, rect, theme::colors().sunken);
         outline(dc, grown(rect, 1), edge, 1);
         for shot in panel.shots.iter().rev() {
             let rect = client(shot.frame, origin);
-            fill(dc, rect, theme::RAISED);
-            outline(dc, rect, theme::FAINT, 1);
+            fill(dc, rect, theme::colors().raised);
+            outline(dc, rect, theme::colors().faint, 1);
             let inside = grown(rect, -point(6.0));
-            write(dc, &shot.title, inside, theme::DIM, DT_CENTER | DT_VCENTER);
+            write(
+                dc,
+                &shot.title,
+                inside,
+                theme::colors().muted,
+                DT_CENTER | DT_VCENTER,
+            );
         }
     }
     if let Some(selected) = picture.selected {
@@ -216,7 +222,7 @@ fn draw(dc: HDC, area: RECT, picture: &Picture, origin: (i32, i32)) {
         outline(
             dc,
             grown(client(selected, origin), width + point(2.0)),
-            theme::THIRD,
+            theme::colors().third,
             width,
         );
     }
@@ -333,6 +339,12 @@ pub struct OverviewWindow {
 }
 
 impl OverviewWindow {
+    /// Repaint the existing picture without replacing thumbnails or taking focus.
+    pub fn repaint(&self) {
+        // SAFETY: this overview owns its live window.
+        let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
+    }
+
     /// Opens the overview over `area` of the screen, in pixels, empty, and gives it focus.
     /// `None` if Windows won't make its window.
     #[must_use]

@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "catppuccin-latte",
+  "tokens": {
+    "bg-primary": "#eff1f5",
+    "bg-sunken": "#f7f8fa",
+    "bg-raised": "#d9dbe2",
+    "text-primary": "#4a4c66",
+    "text-subtle": "#51536c",
+    "text-muted": "#65677d",
+    "border-primary": "#9092a3",
+    "border-muted": "#b5b7c3",
+    "border-secondary": "#d2d4dc",
+    "accent-primary": "#1d63ee",
+    "accent-secondary": "#996114",
+    "accent-tertiary": "#a1518c",
+    "changed": "#b83428",
+    "color-error": "#d20f39",
+    "color-success": "#327c21",
+    "color-warning": "#996114",
+    "red": "#d20f39",
+    "orange": "#b83428",
+    "yellow": "#996114",
+    "green": "#327c21",
+    "cyan": "#13797f",
+    "blue": "#1d63ee",
+    "magenta": "#a1518c"
+  }
+}

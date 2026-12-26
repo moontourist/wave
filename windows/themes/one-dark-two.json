@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "one-dark-two",
+  "tokens": {
+    "bg-primary": "#21252b",
+    "bg-sunken": "#1c2025",
+    "bg-raised": "#303439",
+    "text-primary": "#e6e6e6",
+    "text-subtle": "#a8aaac",
+    "text-muted": "#909294",
+    "border-primary": "#64676a",
+    "border-muted": "#474b50",
+    "border-secondary": "#34383d",
+    "accent-primary": "#71b9f4",
+    "accent-secondary": "#eac786",
+    "accent-tertiary": "#c88bda",
+    "changed": "#e69c83",
+    "color-error": "#e27881",
+    "color-success": "#98c379",
+    "color-warning": "#eac786",
+    "red": "#e27881",
+    "orange": "#e69c83",
+    "yellow": "#eac786",
+    "green": "#98c379",
+    "cyan": "#62bac6",
+    "blue": "#71b9f4",
+    "magenta": "#c88bda"
+  }
+}

@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+moontourist-theme = { version = "=0.1.0", features = ["watch"] }
 ripple-core = { path = "../ripple-core" }
 tracing.workspace = true
 windows = { version = "0.101", features = [

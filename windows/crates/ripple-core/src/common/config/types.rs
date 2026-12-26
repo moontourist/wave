@@ -737,9 +737,13 @@ impl BorderSettings {
             ("active_color", &self.active_color),
             ("inactive_color", &self.inactive_color),
         ] {
+            if key == "active_color" && color == "theme" {
+                continue;
+            }
             if color != crate::common::config::SYSTEM_COLOR && parse_hex_color(color).is_none() {
+                let extra = if key == "active_color" { ", theme" } else { "" };
                 issues.push(format!(
-                    "ui.borders.{key} must be #rrggbb, #rrggbbaa or system, got {color:?}"
+                    "ui.borders.{key} must be #rrggbb, #rrggbbaa{extra} or system, got {color:?}"
                 ));
             }
         }

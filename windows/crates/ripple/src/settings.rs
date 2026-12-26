@@ -73,12 +73,16 @@ pub(crate) fn run(path: PathBuf) -> ExitCode {
     }
 }
 
-/// Launches `ripple --settings` as a child process targeting `path`.
+/// Launches settings as a child process targeting `path`, using `--internal-wm` when running
+/// from the unified `fjord.exe` binary.
 pub(crate) fn open_child(path: &Path) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let mut command = std::process::Command::new(exe);
+    let mut command = std::process::Command::new(&exe);
+    if exe.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("fjord")) {
+        command.arg("--internal-wm");
+    }
     command.arg("--settings").arg("--config").arg(path);
     if let Err(error) = command.spawn() {
         tracing::warn!(%error, "couldn't open settings window");

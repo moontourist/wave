@@ -142,6 +142,35 @@ pub fn workspaces(
         .collect()
 }
 
+/// Display-local workspace metadata for launchers. This skips window enumeration, geometry
+/// queries and tree construction. Keep command indices even when the scope has gaps.
+pub fn workspace_layouts(
+    engine: &LayoutEngine,
+    space: SpaceId,
+    index: Option<usize>,
+) -> Vec<protocol::WorkspaceLayoutData> {
+    let store = engine.workspaces();
+    let active = store.active_workspace(space);
+    store
+        .workspaces_on(space)
+        .enumerate()
+        .filter_map(|(position, id)| {
+            let ordinal = store.workspace_index(space, id).unwrap_or(position);
+            if index.is_some_and(|wanted| wanted != ordinal) {
+                return None;
+            }
+            let workspace = store.workspaces.get(id)?;
+            Some(protocol::WorkspaceLayoutData {
+                id: format!("{id:?}"),
+                index: ordinal,
+                name: workspace.name.clone(),
+                layout_mode: workspace.layout_mode().to_string(),
+                is_active: active == Some(id),
+            })
+        })
+        .collect()
+}
+
 /// Where a workspace sits among `space`'s, counting from 0, as workspace commands count.
 #[must_use]
 pub fn workspace_position(

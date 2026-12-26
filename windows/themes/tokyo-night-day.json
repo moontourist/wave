@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "tokyo-night-day",
+  "tokens": {
+    "bg-primary": "#e1e2e7",
+    "bg-sunken": "#f0f0f3",
+    "bg-raised": "#c9cdda",
+    "text-primary": "#264284",
+    "text-subtle": "#2f4989",
+    "text-muted": "#475e96",
+    "border-primary": "#7889b0",
+    "border-muted": "#a2acc6",
+    "border-secondary": "#c2c7d7",
+    "accent-primary": "#2563b9",
+    "accent-secondary": "#7c5f37",
+    "accent-tertiary": "#7e45c7",
+    "changed": "#a13d44",
+    "color-error": "#bf214f",
+    "color-success": "#526c35",
+    "color-warning": "#7c5f37",
+    "red": "#bf214f",
+    "orange": "#a13d44",
+    "yellow": "#7c5f37",
+    "green": "#526c35",
+    "cyan": "#006c91",
+    "blue": "#2563b9",
+    "magenta": "#7e45c7"
+  }
+}

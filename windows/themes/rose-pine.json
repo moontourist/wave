@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "rose-pine",
+  "tokens": {
+    "bg-primary": "#191724",
+    "bg-sunken": "#15141f",
+    "bg-raised": "#2a2835",
+    "text-primary": "#e0def4",
+    "text-subtle": "#9f9db0",
+    "text-muted": "#878597",
+    "border-primary": "#5e5c6c",
+    "border-muted": "#43414f",
+    "border-secondary": "#2f2d3a",
+    "accent-primary": "#f6c177",
+    "accent-secondary": "#4f89a0",
+    "accent-tertiary": "#c4a7e7",
+    "changed": "#f09486",
+    "color-error": "#eb6f92",
+    "color-success": "#4f89a0",
+    "color-warning": "#f6c177",
+    "red": "#eb6f92",
+    "orange": "#f09486",
+    "yellow": "#f6c177",
+    "green": "#4f89a0",
+    "cyan": "#ebbcba",
+    "blue": "#9ccfd8",
+    "magenta": "#c4a7e7"
+  }
+}

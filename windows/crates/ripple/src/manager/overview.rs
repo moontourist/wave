@@ -68,7 +68,7 @@ enum Pressed {
 /// The open overview.
 #[derive(Debug)]
 pub(super) struct Session {
-    window: OverviewWindow,
+    pub(super) window: OverviewWindow,
     space: SpaceId,
     area: Rect,
     scope: Scope,

@@ -18,6 +18,88 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect { Rect::new(Point::new(x, y), Si
 fn load_config(toml: &str) -> Config { ConfigDocument::load(toml).unwrap().1 }
 
 #[test]
+fn workspace_layouts_match_full_query_and_filter_by_command_index() {
+    let mut platform = FakePlatform::single_display();
+    let mut reactor = Reactor::new(Config::default());
+    reactor.start(&mut platform);
+    let space = reactor.displays()[0].space;
+    let engine = reactor.engine();
+    let full =
+        crate::query::workspaces(engine, reactor.window_store(), space, None, None, |_| None);
+    let brief = crate::query::workspace_layouts(engine, space, None);
+    assert!(brief.len() > 1);
+    assert_eq!(brief.len(), full.len());
+    assert_eq!(brief.iter().filter(|w| w.is_active).count(), 1);
+    for (row, expected) in brief.iter().zip(full) {
+        assert_eq!(row.id, expected.id);
+        assert_eq!(row.index, expected.index);
+        assert_eq!(row.name, expected.name);
+        assert_eq!(row.layout_mode, expected.layout_mode);
+        assert_eq!(row.is_active, expected.is_active);
+        let one = crate::query::workspace_layouts(engine, space, Some(row.index));
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].id, row.id);
+    }
+    assert_eq!(
+        crate::query::workspace_layouts(engine, space, Some(usize::MAX)).len(),
+        0
+    );
+}
+
+// Opt in with cargo test --release -p ripple-core workspace_query_cost -- --ignored --nocapture
+// Keep wall-clock comparisons out of CI. No real windows, pipe traffic or rendering here.
+#[test]
+#[ignore = "release-mode workspace query microbenchmark"]
+#[expect(
+    clippy::print_stdout,
+    reason = "report opt-in timing samples to the benchmark runner"
+)]
+fn workspace_query_cost() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn sample<T>(mut query: impl FnMut() -> T) -> u128 {
+        let start = Instant::now();
+        for _ in 0..1_000 {
+            black_box(query());
+        }
+        start.elapsed().as_nanos() / 1_000
+    }
+
+    for count in [0, 8, 32] {
+        let mut platform = FakePlatform::single_display();
+        for id in 1..=count {
+            platform.add_window(id, id, "editor.exe", "File", rect(10.0, 10.0, 500.0, 400.0));
+        }
+        let mut reactor = Reactor::new(Config::default());
+        reactor.start(&mut platform);
+        let space = reactor.displays()[0].space;
+        let engine = reactor.engine();
+        let full = || {
+            crate::query::workspaces(engine, reactor.window_store(), space, None, None, |id| {
+                reactor.window_data(&platform, id)
+            })
+        };
+        let brief = || crate::query::workspace_layouts(engine, space, None);
+        let windows: usize = full().iter().map(|w| w.window_count).sum();
+        assert_eq!(windows, usize::try_from(count).unwrap());
+        assert_eq!(full().len(), brief().len());
+        let mut previous = Vec::new();
+        let mut current = Vec::new();
+        for _ in 0..11 {
+            previous.push(sample(full));
+            current.push(sample(brief));
+        }
+        previous.sort_unstable();
+        current.sort_unstable();
+        println!(
+            "{windows} windows: full {} ns, metadata {} ns (median batch mean)",
+            previous[5], current[5]
+        );
+    }
+}
+
+#[test]
 fn tiles_two_windows_side_by_side_and_updates_focus_borders() {
     let mut platform = FakePlatform::single_display();
     platform.accent_color = Some((0x5d, 0xe4, 0xc7));

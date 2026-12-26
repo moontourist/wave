@@ -662,31 +662,41 @@ fn manager_binary() -> &'static str {
     }
 }
 
-/// Runs `ripple --settings`, from beside this program.
+fn is_fjord_exe() -> bool {
+    std::env::current_exe()
+        .is_ok_and(|path| path.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("fjord")))
+}
+
+fn manager_command() -> Result<std::process::Command, String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    if is_fjord_exe() {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--internal-wm");
+        Ok(cmd)
+    } else {
+        Ok(std::process::Command::new(exe.with_file_name(manager_binary())))
+    }
+}
+
+/// Runs `ripple --settings` (or `fjord --internal-wm --settings` in single-exe mode).
 fn open_settings() -> Result<(), String> {
-    let ripple = std::env::current_exe()
-        .map_err(|error| error.to_string())?
-        .with_file_name(manager_binary());
-    std::process::Command::new(&ripple)
+    manager_command()?
         .arg("--settings")
         .spawn()
-        .map_err(|error| format!("couldn't run {}: {error}", ripple.display()))?;
+        .map_err(|error| format!("couldn't open settings: {error}"))?;
     Ok(())
 }
 
-/// Runs `ripple --restore`, from beside this program.
+/// Runs `ripple --restore` (or `fjord --internal-wm --restore` in single-exe mode).
 fn restore() -> Result<(), String> {
-    let ripple = std::env::current_exe()
-        .map_err(|error| error.to_string())?
-        .with_file_name(manager_binary());
-    let status = std::process::Command::new(&ripple)
+    let status = manager_command()?
         .arg("--restore")
         .status()
-        .map_err(|error| format!("couldn't run {}: {error}", ripple.display()))?;
+        .map_err(|error| format!("couldn't restore windows: {error}"))?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("ripple --restore failed: {status}"))
+        Err(format!("restore failed: {status}"))
     }
 }
 
@@ -730,8 +740,14 @@ fn run(cli: Cli) -> Result<(), String> {
 }
 
 /// Runs the Windows entry point with the current process arguments.
-pub fn launch() -> ExitCode {
-    match run(Cli::parse()) {
+pub fn launch() -> ExitCode { launch_with_args(std::env::args_os()) }
+
+/// Runs the Windows CLI entry point with explicit arguments (`argv[0]` included).
+pub fn launch_with_args<I, T>(args: I) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone, {
+    match run(Cli::parse_from(args)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let _ = writeln!(std::io::stderr(), "{}: {error}", cli_name());

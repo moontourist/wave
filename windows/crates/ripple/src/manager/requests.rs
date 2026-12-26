@@ -556,17 +556,7 @@ impl Manager {
     }
 
     fn workspace_layouts(&self, space: SpaceId, index: Option<usize>) -> Vec<WorkspaceLayoutData> {
-        self.workspace_data(space)
-            .into_iter()
-            .filter(|workspace| index.is_none_or(|index| workspace.index == index))
-            .map(|workspace| WorkspaceLayoutData {
-                id: workspace.id,
-                index: workspace.index,
-                name: workspace.name,
-                layout_mode: workspace.layout_mode,
-                is_active: workspace.is_active,
-            })
-            .collect()
+        query::workspace_layouts(&self.engine, space, index)
     }
 
     fn windows_on(&self, space: SpaceId) -> Vec<WindowData> {

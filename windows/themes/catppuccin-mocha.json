@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "catppuccin-mocha",
+  "tokens": {
+    "bg-primary": "#1e1e2e",
+    "bg-sunken": "#1a1a28",
+    "bg-raised": "#2d2e3f",
+    "text-primary": "#cdd6f4",
+    "text-subtle": "#9da4be",
+    "text-muted": "#868ca4",
+    "border-primary": "#5e6277",
+    "border-muted": "#444559",
+    "border-secondary": "#313243",
+    "accent-primary": "#89b4fa",
+    "accent-secondary": "#f5c2e7",
+    "accent-tertiary": "#94e2d5",
+    "changed": "#f6b2ab",
+    "color-error": "#f38ba8",
+    "color-success": "#a6e3a1",
+    "color-warning": "#f9e2af",
+    "red": "#f38ba8",
+    "orange": "#f6b2ab",
+    "yellow": "#f9e2af",
+    "green": "#a6e3a1",
+    "cyan": "#94e2d5",
+    "blue": "#89b4fa",
+    "magenta": "#f5c2e7"
+  }
+}

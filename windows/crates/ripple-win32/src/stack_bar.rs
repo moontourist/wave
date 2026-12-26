@@ -202,11 +202,11 @@ fn paint_tab(
     // SAFETY: selects our font into `hdc` and restores the previous one after drawing.
     let prev_font = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
     let color = if tab.selected {
-        theme::TEXT
+        theme::colors().text
     } else if is_hovered {
-        theme::THIRD
+        theme::colors().third
     } else {
-        theme::SUBTLE
+        theme::colors().subtle
     };
     // SAFETY: sets text foreground color on `hdc`.
     let _ = unsafe { SetTextColor(hdc, colorref(color)) };
@@ -246,17 +246,17 @@ fn paint_bar(hwnd: HWND, inner: &Inner) {
     let height = client.bottom - client.top;
 
     // SAFETY: creates plain solid GDI brushes with constant colors.
-    let bg_brush = unsafe { CreateSolidBrush(colorref(theme::SUNKEN)) };
+    let bg_brush = unsafe { CreateSolidBrush(colorref(theme::colors().sunken)) };
     let font_px = scaled(12.0, inner.spec.scale, 10);
     let palette = Palette {
         // SAFETY: creates plain solid GDI brushes with constant colors.
-        raised: unsafe { CreateSolidBrush(colorref(theme::RAISED)) },
+        raised: unsafe { CreateSolidBrush(colorref(theme::colors().raised)) },
         // SAFETY: creates plain solid GDI brushes with constant colors.
-        line: unsafe { CreateSolidBrush(colorref(theme::LINE)) },
+        line: unsafe { CreateSolidBrush(colorref(theme::colors().line)) },
         // SAFETY: creates plain solid GDI brushes with constant colors.
-        accent: unsafe { CreateSolidBrush(colorref(theme::TITLE)) },
+        accent: unsafe { CreateSolidBrush(colorref(theme::colors().title)) },
         // SAFETY: creates plain solid GDI brushes with constant colors.
-        hover: unsafe { CreateSolidBrush(colorref(theme::THIRD)) },
+        hover: unsafe { CreateSolidBrush(colorref(theme::colors().third)) },
         regular: theme::mono_font(font_px, false),
         bold: theme::mono_font(font_px, true),
         pad_x: scaled(8.0, inner.spec.scale, 4),
@@ -458,6 +458,14 @@ pub struct StackBar {
 }
 
 impl StackBar {
+    /// Repaint the existing tabs without changing geometry or hover state.
+    pub fn repaint(&self) {
+        if self.shown {
+            // SAFETY: invalidates only this bar's own window.
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        }
+    }
+
     /// Creates a hidden stack bar window. Returns `None` if Win32 window creation fails.
     #[must_use]
     pub fn new() -> Option<Self> {

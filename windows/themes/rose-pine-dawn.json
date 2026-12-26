@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "rose-pine-dawn",
+  "tokens": {
+    "bg-primary": "#faf4ed",
+    "bg-sunken": "#fcfaf6",
+    "bg-raised": "#e3dedc",
+    "text-primary": "#504c70",
+    "text-subtle": "#575376",
+    "text-muted": "#6c6784",
+    "border-primary": "#9894a5",
+    "border-muted": "#bfb9c1",
+    "border-secondary": "#ddd7d8",
+    "accent-primary": "#976522",
+    "accent-secondary": "#286983",
+    "accent-tertiary": "#7b6890",
+    "changed": "#9e5e4c",
+    "color-error": "#a3596e",
+    "color-success": "#286983",
+    "color-warning": "#976522",
+    "red": "#a3596e",
+    "orange": "#9e5e4c",
+    "yellow": "#976522",
+    "green": "#286983",
+    "cyan": "#9d5f5c",
+    "blue": "#457780",
+    "magenta": "#7b6890"
+  }
+}

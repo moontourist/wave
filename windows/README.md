@@ -32,6 +32,18 @@ Hold Caps Lock for each shortcut. Existing custom bindings take precedence.
 
 Use **edit config** in the tray to open `~/.config/ripple/config.toml`. Saving reloads the file. The ZIP includes `ripple.default.toml` as a reference. The default spring lasts 220 ms and uses each destination monitor's refresh rate. To disable animation, set `animate = false` under `[settings]`.
 
+## Shared themes with fjord
+
+Wave for Windows follows the [suite palette](themes/README.md) in
+`~/.config/moontourist/theme.json` for the overview, stack tabs, tray and settings.
+Choose a palette in Yamato, type `theme` in Jolt or run `fjord theme set fjord`.
+Invalid edits keep the last good palette. Removing the file restores Poimandres.
+Set `MOONTOURIST_THEME_DIR` before launching for an isolated profile.
+
+To make the focused outline follow the palette too, set `active_color = "theme"`
+under `[settings.ui.borders]` in the Wave config. The default `"system"` keeps
+the Windows accent. Explicit hex values and the inactive border stay independent.
+
 ## Quit and recover windows
 
 Wave parks hidden workspaces off-screen. Choose **quit** from the tray to bring those windows back. If you had to force the manager to stop, run `.\wave.exe --restore` from the extracted folder before restarting. To roll back, disable startup in the tray, quit, then launch the previous build and re-enable startup if needed.

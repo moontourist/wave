@@ -5,14 +5,16 @@
 use std::sync::OnceLock;
 
 use ripple_core::geometry::Rect;
+use ripple_core::window::NativeId;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
-    ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDPREV, GWL_EXSTYLE, GetWindow,
+    GetWindowLongPtrW, HWND_TOP, HWND_TOPMOST, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -148,20 +150,28 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    /// A new overlay, hidden. `None` if Windows won't make its window.
+    /// A new topmost overlay, hidden (used for drag-drop previews). `None` if Windows won't make
+    /// its window.
     #[must_use]
-    pub fn new() -> Option<Self> {
+    pub fn new() -> Option<Self> { Self::create(true) }
+
+    /// A new non-topmost overlay, hidden (used for per-window focus outlines anchored in normal
+    /// Z-order so background outlines never draw over higher windows or launchers).
+    #[must_use]
+    pub fn new_normal() -> Option<Self> { Self::create(false) }
+
+    fn create(topmost: bool) -> Option<Self> {
         if !class() {
             return None;
+        }
+        let mut ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        if topmost {
+            ex_style |= WS_EX_TOPMOST;
         }
         // SAFETY: the class was registered above; the names are static strings; no parameter.
         let window = unsafe {
             CreateWindowExW(
-                WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_TOPMOST
-                    | WS_EX_NOACTIVATE,
+                ex_style,
                 w!("ripple overlay"),
                 w!(""),
                 WS_POPUP,
@@ -183,12 +193,47 @@ impl Overlay {
         })
     }
 
+    /// Anchors this overlay immediately above `target` in the desktop Z-order without activating
+    /// either window. Prevents an unfocused or fading border from drawing on top of higher windows.
+    pub fn place_above(&self, target: NativeId) {
+        let Some(target_hwnd) = crate::window::hwnd(target) else {
+            return;
+        };
+        // SAFETY: read-only window list query on a valid handle; returns Err if none sits above.
+        let prev = unsafe { GetWindow(target_hwnd, GW_HWNDPREV) }.ok();
+        if prev == Some(self.window) {
+            return;
+        }
+        let insert_after = match prev {
+            Some(above) if !above.is_invalid() => above,
+            _ => {
+                // SAFETY: read-only extended style query on `target_hwnd`.
+                let ex = unsafe { GetWindowLongPtrW(target_hwnd, GWL_EXSTYLE) };
+                let is_topmost = (u32::try_from(ex).unwrap_or(0) & WS_EX_TOPMOST.0) != 0;
+                if is_topmost { HWND_TOPMOST } else { HWND_TOP }
+            }
+        };
+        // SAFETY: repositions only this overlay's Z-order without changing focus, size or bounds.
+        let _ = unsafe {
+            SetWindowPos(
+                self.window,
+                Some(insert_after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+            )
+        };
+    }
+
     /// Shows a rounded rectangle in `look` filling `frame`, in physical pixels. The same shape
     /// somewhere else only moves, without painting it again.
     pub fn show(&mut self, frame: Rect, look: Look) { self.show_with_opacity(frame, look, 1.0); }
 
     /// Shows a rounded rectangle in `look` filling `frame`, scaled by overall `opacity` (`0.0` to
-    /// `1.0`). Changing only position or opacity reuses the current pixels.
+    /// `1.0`). Changing only position or opacity reuses DWM's retained pixels with zero bitmap
+    /// reallocation or upload.
     pub fn show_with_opacity(&mut self, frame: Rect, look: Look, opacity: f64) {
         let alpha = byte(opacity);
         if alpha == 0 {
@@ -213,10 +258,17 @@ impl Overlay {
             x: px(frame.origin.x),
             y: px(frame.origin.y),
         };
-        let moved = self.showing.is_some_and(|(shown, style, opacity)| {
-            style == look && opacity == alpha && shown.size == frame.size && self.move_to(at)
+        let reused = self.showing.is_some_and(|(shown, style, prev_alpha)| {
+            if style != look || shown.size != frame.size {
+                return false;
+            }
+            if prev_alpha == alpha {
+                self.move_to(at)
+            } else {
+                self.realpha(at, alpha)
+            }
         });
-        if !moved && !self.draw(at, width, height, look, alpha) {
+        if !reused && !self.draw(at, width, height, look, alpha) {
             self.hide();
             return;
         }
@@ -237,6 +289,33 @@ impl Overlay {
                 0,
                 0,
                 SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            )
+        }
+        .is_ok()
+    }
+
+    /// Updates only position and constant opacity on an already-uploaded layered window without
+    /// reallocating or re-uploading the DIB surface.
+    fn realpha(&self, at: POINT, alpha: u8) -> bool {
+        let blend = BLENDFUNCTION {
+            BlendOp: u8::try_from(AC_SRC_OVER).unwrap_or(0),
+            BlendFlags: 0,
+            SourceConstantAlpha: alpha,
+            AlphaFormat: u8::try_from(AC_SRC_ALPHA).unwrap_or(1),
+        };
+        // SAFETY: passing `hdcSrc = None` updates only position and constant alpha on the
+        // existing layered window image; `at` and `blend` stay live for the synchronous call.
+        unsafe {
+            UpdateLayeredWindow(
+                self.window,
+                None,
+                Some(&raw const at),
+                None,
+                None,
+                None,
+                COLORREF(0),
+                Some(&raw const blend),
+                ULW_ALPHA,
             )
         }
         .is_ok()
@@ -491,9 +570,18 @@ mod tests {
         overlay.release_pixels();
         assert!(overlay.surface.is_none());
         assert!(overlay.showing.is_some());
+        // Opacity-only fade reuses DWM's retained layered surface with zero DIB reallocation.
         overlay.show_with_opacity(frame, LOOK, 0.5);
-        assert!(overlay.surface.is_some());
+        assert!(overlay.surface.is_none());
         assert_eq!(overlay.showing, Some((frame, LOOK, 128)));
+        // Changing size allocates a new surface and redraws cleanly.
+        let resized = Rect::new(
+            ripple_core::geometry::Point::new(10.0, 10.0),
+            ripple_core::geometry::Size::new(140.0, 90.0),
+        );
+        overlay.show_with_opacity(resized, LOOK, 0.5);
+        assert!(overlay.surface.is_some());
+        assert_eq!(overlay.showing, Some((resized, LOOK, 128)));
         // Other tests open windows at the same time, so focus may move; never to the overlay.
         let own = crate::window::native_id(overlay.window);
         assert!(own.is_some());

@@ -1,4 +1,4 @@
-//! Caps Lock as the Hyper key. A low-level keyboard hook takes Caps Lock away from Windows: held,
+//! A configurable Hyper key. A low-level hook takes one physical key away from Windows: held,
 //! it makes the next key a Hyper binding; tapped alone, it does what the config says.
 //!
 //! Every key on the system waits for a low-level hook, and Windows removes hooks that keep it
@@ -35,6 +35,17 @@ use crate::keys;
 
 /// Caps Lock's virtual-key code.
 const CAPS_LOCK: u32 = 0x14;
+
+pub use moontourist_theme::session::{Hyper, ready as suite_ready};
+
+fn source_code(source: Hyper) -> u32 {
+    match source {
+        Hyper::CapsLock => CAPS_LOCK,
+        Hyper::Menu => 0x5d,
+        Hyper::ScrollLock => 0x91,
+        Hyper::F13 => 0x7c,
+    }
+}
 /// Escape's virtual-key code.
 const ESCAPE: u16 = 0x1b;
 /// A key code Windows leaves unassigned. Pressing it while Alt or Win is held keeps their release
@@ -78,6 +89,7 @@ fn is_modifier(vk: u32) -> bool { matches!(vk, 0x10..=0x12 | 0xa0..=0xa5 | 0x5b 
 /// The hook's state: which keys are bound, and what Caps Lock is doing.
 #[derive(Debug, Default)]
 struct Caps {
+    source: Hyper,
     /// Binding ids by key and the modifier families held with Caps Lock.
     bindings: HashMap<(u32, Modifiers), i32>,
     tap: Option<Tap>,
@@ -100,7 +112,7 @@ impl Caps {
         if self.held && now.wrapping_sub(self.last) > STALE_AFTER {
             self.held = false;
         }
-        if vk == CAPS_LOCK {
+        if vk == source_code(self.source) {
             if down {
                 if !self.held {
                     self.held = true;
@@ -206,7 +218,13 @@ fn decide(info: &KBDLLHOOKSTRUCT, down: bool) -> bool {
     if info.dwExtraInfo == OWN_INPUT {
         return false;
     }
-    let held = if down && info.vkCode != CAPS_LOCK {
+    let needs_modifiers = down
+        && CAPS.with_borrow(|state| {
+            state.as_ref().is_some_and(|caps| {
+                caps.held && info.vkCode != source_code(caps.source) && !is_modifier(info.vkCode)
+            })
+        });
+    let held = if needs_modifiers {
         held_modifiers()
     } else {
         Modifiers::empty()
@@ -310,6 +328,19 @@ impl HyperKey {
     ///
     /// When Windows won't install the hook, or its thread won't start.
     pub fn install(bindings: &[(i32, Hotkey)], tap: Tap) -> windows::core::Result<Self> {
+        Self::install_source(bindings, tap, Hyper::CapsLock)
+    }
+
+    /// Capture a physical key for the lifetime of the existing hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns the hook installation or thread startup error.
+    pub fn install_source(
+        bindings: &[(i32, Hotkey)],
+        tap: Tap,
+        source: Hyper,
+    ) -> windows::core::Result<Self> {
         let bindings = bindings
             .iter()
             .filter_map(|(id, hotkey)| {
@@ -320,6 +351,7 @@ impl HyperKey {
         // SAFETY: takes no arguments.
         let target = unsafe { GetCurrentThreadId() };
         let caps = Caps {
+            source,
             bindings,
             tap: Some(tap),
             target,
@@ -362,6 +394,25 @@ mod tests {
             bindings: HashMap::from([((H, none()), 7), ((H, Modifiers::SHIFT), 8)]),
             tap: Some(tap),
             ..Caps::default()
+        }
+    }
+
+    #[test]
+    fn suite_keys_only_take_over_the_selected_source() {
+        for key in Hyper::ALL {
+            let mut state = caps(Tap::Nothing);
+            state.source = key;
+            let vk = source_code(key);
+            if key != Hyper::CapsLock {
+                assert_eq!(state.key(CAPS_LOCK, true, none(), 0), Decision::Pass);
+                assert_eq!(state.key(CAPS_LOCK, false, none(), 1), Decision::Pass);
+            }
+            assert_eq!(state.key(vk, true, none(), 2), Decision::Swallow);
+            assert_eq!(state.key(H, true, none(), 3), Decision::Fire(7));
+            assert_eq!(state.key(H, true, none(), 4), Decision::Swallow);
+            assert_eq!(state.key(vk, false, none(), 5), Decision::Swallow);
+            assert_eq!(state.key(H, false, none(), 6), Decision::Swallow);
+            assert_eq!(state.key(H, true, none(), 7), Decision::Pass);
         }
     }
 

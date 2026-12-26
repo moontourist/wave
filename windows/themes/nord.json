@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "nord",
+  "tokens": {
+    "bg-primary": "#2e3440",
+    "bg-sunken": "#282d37",
+    "bg-raised": "#3c424d",
+    "text-primary": "#d8dee9",
+    "text-subtle": "#b7bdc8",
+    "text-muted": "#9da3ae",
+    "border-primary": "#707681",
+    "border-muted": "#535964",
+    "border-secondary": "#404651",
+    "accent-primary": "#88c0d0",
+    "accent-secondary": "#b691af",
+    "accent-tertiary": "#81a1c1",
+    "changed": "#dca78e",
+    "color-error": "#cf8a90",
+    "color-success": "#a3be8c",
+    "color-warning": "#ebcb8b",
+    "red": "#cf8a90",
+    "orange": "#dca78e",
+    "yellow": "#ebcb8b",
+    "green": "#a3be8c",
+    "cyan": "#88c0d0",
+    "blue": "#81a1c1",
+    "magenta": "#b691af"
+  }
+}

@@ -16,7 +16,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NIN_SELECT,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
     NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -43,8 +43,7 @@ const TRAY_CLASS: PCWSTR = w!("ripple.tray");
 /// The message Explorer broadcasts when the taskbar is created again, as after it crashes.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
-/// The icon, 16 by 16: the family's `[r]` mark, its brackets in the title color and the letter in
-/// the mark color (`TITLE` and `MARK` in `brand/theme.rs`), on nothing.
+/// The standalone 16×16 `[r]` mark, brackets in the title color and the letter in the mark color.
 const ICON: [&str; 16] = [
     "................",
     "................",
@@ -63,15 +62,32 @@ const ICON: [&str; 16] = [
     "................",
     "................",
 ];
-/// Poimandres' green, the brand's `TITLE`, as BGRA.
-const BRACKET: [u8; 4] = bgra(theme::TITLE);
-/// Poimandres' pink, the brand's `MARK`, as BGRA.
-const LETTER: [u8; 4] = bgra(theme::MARK);
+
+/// The unified 16×16 `[f]` fjord mark, matching `assets/mark.svg`: brackets in the title color
+/// and offset-crossbar lowercase `f` in the mark color.
+const FJORD_ICON: [&str; 16] = [
+    "................",
+    "................",
+    ".bb....rrrr..bb.",
+    ".b....rr......b.",
+    ".b....rr......b.",
+    ".b...rrrrrr...b.",
+    ".b...rrrrrr...b.",
+    ".b....rr......b.",
+    ".b....rr......b.",
+    ".b....rr......b.",
+    ".b....rr......b.",
+    ".b....rr......b.",
+    ".b............b.",
+    ".bb..........bb.",
+    "................",
+    "................",
+];
 
 /// A row rendered in the owner-drawn tray menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MenuRow {
-    /// Branded header (for example `"[r] ripple"`).
+    /// Branded header (for example `"[f] fjord"` or `"[r] ripple"`).
     Header(String),
     /// Horizontal rule.
     Separator,
@@ -80,17 +96,20 @@ enum MenuRow {
 }
 
 /// The icon's pixels at `size` by `size`, top row first, as BGRA.
-fn icon_pixels(size: u32) -> Vec<u8> {
+fn icon_pixels(size: u32, fjord: bool) -> Vec<u8> {
+    let grid = if fjord { &FJORD_ICON } else { &ICON };
+    let bracket = bgra(theme::colors().title);
+    let letter = bgra(theme::colors().mark);
     let size = size.max(1);
     let mut pixels = Vec::new();
     for y in 0..size {
         for x in 0..size {
             let cell = |at: u32| usize::try_from(at * 16 / size).unwrap_or(0);
-            let pixel = ICON.get(cell(y)).and_then(|row| row.as_bytes().get(cell(x))).map_or(
+            let pixel = grid.get(cell(y)).and_then(|row| row.as_bytes().get(cell(x))).map_or(
                 [0; 4],
                 |&kind| match kind {
-                    b'b' => BRACKET,
-                    b'r' => LETTER,
+                    b'b' => bracket,
+                    b'r' => letter,
                     _ => [0; 4],
                 },
             );
@@ -101,11 +120,11 @@ fn icon_pixels(size: u32) -> Vec<u8> {
 }
 
 /// Makes the icon at the notification area's size.
-fn make_icon() -> Option<HICON> {
+fn make_icon(fjord: bool) -> Option<HICON> {
     // SAFETY: takes a plain value.
     let size = u32::try_from(unsafe { GetSystemMetrics(SM_CXSMICON) }).unwrap_or(16).max(16);
     let edge = i32::try_from(size).ok()?;
-    let colors = icon_pixels(size);
+    let colors = icon_pixels(size, fjord);
     // The 1-bit mask, rows padded to 16 bits; all clear, so the colors' alpha decides.
     let mask = vec![0_u8; usize::try_from(size.div_ceil(16) * 2 * size).ok()?];
     // SAFETY: a null name is this program's own module.
@@ -130,6 +149,7 @@ fn make_icon() -> Option<HICON> {
 #[derive(Clone, Debug)]
 struct State {
     icon: HICON,
+    fjord: bool,
     tip: String,
     title: String,
     items: Vec<(u32, String)>,
@@ -141,28 +161,33 @@ thread_local! {
     static MENU_ROWS: RefCell<Vec<MenuRow>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Splits a header like `"[r] ripple"` into colored spans: `[` in `TITLE`, `r` in `MARK`, and
-/// the remainder in `TITLE`.
+/// Splits a branded header like `"[f] fjord"` or `"[r] ripple"` into colored spans: `[` in
+/// `TITLE`, the single-character mark in `MARK`, and the remainder in `TITLE`.
 fn header_spans(title: &str) -> Vec<(&str, (u8, u8, u8))> {
-    if let Some(rest) = title.strip_prefix("[r]") {
-        vec![
-            ("[", theme::TITLE),
-            ("r", theme::MARK),
-            ("]", theme::TITLE),
-            (rest, theme::TITLE),
-        ]
-    } else {
-        vec![(title, theme::TITLE)]
+    for (prefix, mark) in [("[f]", "f"), ("[~]", "~"), ("[w]", "w"), ("[r]", "r")] {
+        if let Some(rest) = title.strip_prefix(prefix) {
+            return vec![
+                ("[", theme::colors().title),
+                (mark, theme::colors().mark),
+                ("]", theme::colors().title),
+                (rest, theme::colors().title),
+            ];
+        }
     }
+    vec![(title, theme::colors().title)]
 }
 
 /// Splits a toggle label (`"[x] ..."` or `"[ ] ..."`) into its colored checkbox prefix and text.
 fn item_spans(label: &str, selected: bool) -> Vec<(&str, (u8, u8, u8))> {
-    let text_color = if selected { theme::THIRD } else { theme::TEXT };
+    let text_color = if selected {
+        theme::colors().third
+    } else {
+        theme::colors().text
+    };
     if let Some(rest) = label.strip_prefix("[x]") {
-        vec![("[x]", theme::OK), (rest, text_color)]
+        vec![("[x]", theme::colors().ok), (rest, text_color)]
     } else if let Some(rest) = label.strip_prefix("[ ]") {
-        vec![("[ ]", theme::EDGE), (rest, text_color)]
+        vec![("[ ]", theme::colors().edge), (rest, text_color)]
     } else {
         vec![(label, text_color)]
     }
@@ -261,14 +286,14 @@ fn draw_item(draw: &DRAWITEMSTRUCT) {
 
     match row {
         MenuRow::Header(title) => {
-            fill_rect(dc, rect, theme::SUNKEN);
+            fill_rect(dc, rect, theme::colors().sunken);
             let rule = RECT {
                 left: rect.left,
                 top: rect.bottom - 1,
                 right: rect.right,
                 bottom: rect.bottom,
             };
-            fill_rect(dc, rule, theme::LINE);
+            fill_rect(dc, rule, theme::colors().line);
             let font = mono_font(scale_px(14), true);
             // SAFETY: selects our font into `dc` and restores the previous one below.
             let old = unsafe { SelectObject(dc, HGDIOBJ(font.0)) };
@@ -286,7 +311,7 @@ fn draw_item(draw: &DRAWITEMSTRUCT) {
             let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
         }
         MenuRow::Separator => {
-            fill_rect(dc, rect, theme::BG);
+            fill_rect(dc, rect, theme::colors().bg);
             let mid = rect.top + (rect.bottom - rect.top) / 2;
             let rule = RECT {
                 left: rect.left + 8,
@@ -294,10 +319,14 @@ fn draw_item(draw: &DRAWITEMSTRUCT) {
                 right: rect.right - 8,
                 bottom: mid + 1,
             };
-            fill_rect(dc, rule, theme::LINE);
+            fill_rect(dc, rule, theme::colors().line);
         }
         MenuRow::Item(label) => {
-            let bg = if selected { theme::RAISED } else { theme::BG };
+            let bg = if selected {
+                theme::colors().raised
+            } else {
+                theme::colors().bg
+            };
             fill_rect(dc, rect, bg);
             if selected {
                 let accent = RECT {
@@ -306,7 +335,7 @@ fn draw_item(draw: &DRAWITEMSTRUCT) {
                     right: rect.left + 2,
                     bottom: rect.bottom,
                 };
-                fill_rect(dc, accent, theme::THIRD);
+                fill_rect(dc, accent, theme::colors().third);
             }
             let font = mono_font(scale_px(13), false);
             // SAFETY: selects our font into `dc` and restores the previous one below.
@@ -366,7 +395,7 @@ fn choose(window: HWND, title: &str, items: &[(u32, String)], at: POINT) -> Opti
     let menu = unsafe { CreatePopupMenu() }.ok()?;
     // Paint the menu gutter itself in `BG` so no light Windows chrome shows around the rows.
     // SAFETY: takes a plain `COLORREF`.
-    let bg_brush = unsafe { CreateSolidBrush(colorref(theme::BG)) };
+    let bg_brush = unsafe { CreateSolidBrush(colorref(theme::colors().bg)) };
     let info = MENUINFO {
         cbSize: u32::try_from(size_of::<MENUINFO>()).unwrap_or(0),
         fMask: MIM_BACKGROUND,
@@ -573,9 +602,11 @@ impl Tray {
     /// a code to send and its label; codes must not be zero. `None` if Windows won't show it.
     #[must_use]
     pub fn show(tip: &str, title: &str, items: &[(u32, &str)]) -> Option<Self> {
+        let fjord = title.starts_with("[f]");
         let window = tray_window()?;
         let state = State {
-            icon: make_icon()?,
+            icon: make_icon(fjord)?,
+            fjord,
             tip: tip.to_owned(),
             title: title.to_owned(),
             items: items.iter().map(|&(code, label)| (code, label.to_owned())).collect(),
@@ -583,6 +614,26 @@ impl Tray {
         TRAYS.with_borrow_mut(|trays| trays.insert(window.0.addr(), state));
         let tray = Self { window };
         add_icon(window).then_some(tray)
+    }
+
+    /// Update the icon in place. An open menu retains its own brushes until dismissal.
+    pub fn recolor(&self) {
+        let fjord = TRAYS
+            .with_borrow(|trays| trays.get(&self.window.0.addr()).is_some_and(|state| state.fjord));
+        let Some(next) = make_icon(fjord) else { return };
+        let mut data = icon_data(self.window, None);
+        data.uFlags = NIF_ICON;
+        data.hIcon = next;
+        // SAFETY: the new icon is owned and the identifier belongs to this tray.
+        let updated = unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const data) }.as_bool();
+        let unused = TRAYS.with_borrow_mut(|trays| {
+            if updated && let Some(state) = trays.get_mut(&self.window.0.addr()) {
+                return std::mem::replace(&mut state.icon, next);
+            }
+            next
+        });
+        // SAFETY: only destroy the icon not kept by the tray.
+        let _ = unsafe { DestroyIcon(unused) };
     }
 
     /// Changes the label of the item with `code`, as for a toggle's `[ ]` and `[x]`.
@@ -621,27 +672,33 @@ mod tests {
 
     #[test]
     fn header_and_toggle_labels_split_into_brand_spans() {
+        assert_eq!(header_spans("[f] fjord"), vec![
+            ("[", theme::colors().title),
+            ("f", theme::colors().mark),
+            ("]", theme::colors().title),
+            (" fjord", theme::colors().title),
+        ]);
         assert_eq!(header_spans("[r] ripple"), vec![
-            ("[", theme::TITLE),
-            ("r", theme::MARK),
-            ("]", theme::TITLE),
-            (" ripple", theme::TITLE),
+            ("[", theme::colors().title),
+            ("r", theme::colors().mark),
+            ("]", theme::colors().title),
+            (" ripple", theme::colors().title),
         ]);
         assert_eq!(item_spans("[x] start with windows", false), vec![
-            ("[x]", theme::OK),
-            (" start with windows", theme::TEXT)
+            ("[x]", theme::colors().ok),
+            (" start with windows", theme::colors().text)
         ]);
         assert_eq!(item_spans("[ ] start with windows", true), vec![
-            ("[ ]", theme::EDGE),
-            (" start with windows", theme::THIRD)
+            ("[ ]", theme::colors().edge),
+            (" start with windows", theme::colors().third)
         ]);
-        assert_eq!(item_spans("quit", false), vec![("quit", theme::TEXT)]);
+        assert_eq!(item_spans("quit", false), vec![("quit", theme::colors().text)]);
     }
 
     #[test]
     fn the_icon_is_the_mark_at_any_size() {
         for size in [16, 20, 24, 32] {
-            let pixels = icon_pixels(size);
+            let pixels = icon_pixels(size, false);
             assert_eq!(pixels.len(), usize::try_from(size * size * 4).unwrap());
             let at = |x: u32, y: u32| {
                 let start = usize::try_from((y * size + x) * 4).unwrap();
@@ -651,10 +708,11 @@ mod tests {
             let cell = |n: u32| (n * size).div_ceil(16);
             // The corners are clear, the left bracket's top is green, the letter's stem is pink.
             assert_eq!(at(0, 0), [0; 4]);
-            assert_eq!(at(cell(1), cell(2)), BRACKET);
-            assert_eq!(at(cell(4), cell(8)), LETTER);
+            assert_eq!(at(cell(1), cell(2)), bgra(theme::colors().title));
+            assert_eq!(at(cell(4), cell(8)), bgra(theme::colors().mark));
             assert_eq!(at(cell(8), cell(8)), [0; 4]);
         }
+        assert_eq!(icon_pixels(16, true).len(), 16 * 16 * 4);
     }
 
     #[test]

@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "kanagawa-wave",
+  "tokens": {
+    "bg-primary": "#1f1f28",
+    "bg-sunken": "#1b1b22",
+    "bg-raised": "#2f2f34",
+    "text-primary": "#dcd7ba",
+    "text-subtle": "#a9a592",
+    "text-muted": "#908d7f",
+    "border-primary": "#64635e",
+    "border-muted": "#484747",
+    "border-secondary": "#333338",
+    "accent-primary": "#c0a36e",
+    "accent-secondary": "#d0686a",
+    "accent-tertiary": "#7e9cd8",
+    "changed": "#c9836c",
+    "color-error": "#d0686a",
+    "color-success": "#76946a",
+    "color-warning": "#c0a36e",
+    "red": "#d0686a",
+    "orange": "#c9836c",
+    "yellow": "#c0a36e",
+    "green": "#76946a",
+    "cyan": "#6a9589",
+    "blue": "#7e9cd8",
+    "magenta": "#957fb8"
+  }
+}

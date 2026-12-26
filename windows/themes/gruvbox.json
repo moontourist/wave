@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "gruvbox",
+  "tokens": {
+    "bg-primary": "#282828",
+    "bg-sunken": "#222222",
+    "bg-raised": "#373633",
+    "text-primary": "#ebdbb2",
+    "text-subtle": "#b8ad8e",
+    "text-muted": "#9e947c",
+    "border-primary": "#6f6a5a",
+    "border-muted": "#514d45",
+    "border-secondary": "#3c3b36",
+    "accent-primary": "#d79921",
+    "accent-secondary": "#da8149",
+    "accent-tertiary": "#62989b",
+    "changed": "#d79921",
+    "color-error": "#dd6e69",
+    "color-success": "#98971a",
+    "color-warning": "#d79921",
+    "red": "#dd6e69",
+    "orange": "#da8149",
+    "yellow": "#d79921",
+    "green": "#98971a",
+    "cyan": "#689d6a",
+    "blue": "#62989b",
+    "magenta": "#d3869b"
+  }
+}

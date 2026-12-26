@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "matte-black",
+  "tokens": {
+    "bg-primary": "#121212",
+    "bg-sunken": "#0f0f0f",
+    "bg-raised": "#252525",
+    "text-primary": "#bebebe",
+    "text-subtle": "#9a9a9a",
+    "text-muted": "#838383",
+    "border-primary": "#5a5a5a",
+    "border-muted": "#3e3e3e",
+    "border-secondary": "#2a2a2a",
+    "accent-primary": "#ffc107",
+    "accent-secondary": "#cc5858",
+    "accent-tertiary": "#e68e0d",
+    "changed": "#d05c5c",
+    "color-error": "#d35f5f",
+    "color-success": "#ffc107",
+    "color-warning": "#cc5858",
+    "red": "#d35f5f",
+    "orange": "#d05c5c",
+    "yellow": "#cc5858",
+    "green": "#ffc107",
+    "cyan": "#bebebe",
+    "blue": "#e68e0d",
+    "magenta": "#d35f5f"
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "ayu-mirage",
+  "tokens": {
+    "bg-primary": "#1f2430",
+    "bg-sunken": "#1b1f29",
+    "bg-raised": "#2e333d",
+    "text-primary": "#cccac2",
+    "text-subtle": "#aaaaa5",
+    "text-muted": "#90918f",
+    "border-primary": "#64676a",
+    "border-muted": "#474a52",
+    "border-secondary": "#333740",
+    "accent-primary": "#facc6e",
+    "accent-secondary": "#f3a371",
+    "accent-tertiary": "#6dcbfa",
+    "changed": "#facc6e",
+    "color-error": "#ed8274",
+    "color-success": "#87d96c",
+    "color-warning": "#facc6e",
+    "red": "#ed8274",
+    "orange": "#f3a371",
+    "yellow": "#facc6e",
+    "green": "#87d96c",
+    "cyan": "#90e1c6",
+    "blue": "#6dcbfa",
+    "magenta": "#dabafa"
+  }
+}

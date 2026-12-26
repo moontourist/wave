@@ -1,8 +1,15 @@
-//! Poimandres color tokens from `brand/theme.rs` and shared GDI helpers for ripple's native UI
+//! Native colors with a poimandres fallback and shared GDI helpers.
 //! (the tray menu, the overview, and the settings window).
 //!
 //! Every color in ripple's UI comes from here rather than inline hex literals.
 
+use std::cell::Cell;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use moontourist_theme::transition::Transition;
+pub use moontourist_theme::watch::Updates;
+use moontourist_theme::{RgbTheme, Theme};
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, FW_BOLD, FW_NORMAL,
@@ -10,48 +17,95 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::core::w;
 
-/// Window background (`#1a1e28`).
-pub const BG: (u8, u8, u8) = (0x1a, 0x1e, 0x28);
-/// Fields, wells and panels, a step darker (`#161a22`).
-pub const SUNKEN: (u8, u8, u8) = (0x16, 0x1a, 0x22);
-/// Hover and raised bars, a step lighter (`#292e3a`).
-pub const RAISED: (u8, u8, u8) = (0x29, 0x2e, 0x3a);
-/// Body text (`#a6accd`).
-pub const TEXT: (u8, u8, u8) = (0xa6, 0xac, 0xcd);
-/// Secondary text (`#9ca2c1`).
-pub const SUBTLE: (u8, u8, u8) = (0x9c, 0xa2, 0xc1);
-/// Labels and hints (`#858aa6`).
-pub const DIM: (u8, u8, u8) = (0x85, 0x8a, 0xa6);
-/// Frames, switch borders, the `[ ]` of an unset toggle (`#5c6175`).
-pub const EDGE: (u8, u8, u8) = (0x5c, 0x61, 0x75);
-/// Box borders at rest, rules. Lines only, never text (`#414555`).
-pub const LINE: (u8, u8, u8) = (0x41, 0x45, 0x55);
-/// Table rules and empty tracks. Lines only (`#2d323f`).
-pub const FAINT: (u8, u8, u8) = (0x2d, 0x32, 0x3f);
-/// The project's name, headings, primary accent (`#5de4c7`).
-pub const TITLE: (u8, u8, u8) = (0x5d, 0xe4, 0xc7);
-/// The letter in `[r]`, chosen tab, secondary accent (`#e5a9ae`).
-pub const MARK: (u8, u8, u8) = (0xe5, 0xa9, 0xae);
-/// Links, focus rings, hover borders (`#add7ff`).
-pub const THIRD: (u8, u8, u8) = (0xad, 0xd7, 0xff);
-/// Changed but not saved, chosen segment (`#fffac2`).
-pub const CHANGED: (u8, u8, u8) = (0xff, 0xfa, 0xc2);
-/// Errors only (`#d0679d`).
-pub const ERROR: (u8, u8, u8) = (0xd0, 0x67, 0x9d);
-/// Passed, `[x]` toggle (`#5de4c7`).
-pub const OK: (u8, u8, u8) = (0x5d, 0xe4, 0xc7);
-/// Warning (`#fffac2`).
-pub const WARN: (u8, u8, u8) = (0xff, 0xfa, 0xc2);
+fn standalone() -> RgbTheme {
+    static DEFAULT: OnceLock<RgbTheme> = OnceLock::new();
+    *DEFAULT.get_or_init(|| {
+        let source = include_str!("../../../themes/poimandres.json");
+        let palette = Theme::shared(source).map_or_default(|(_, theme)| theme);
+        RgbTheme::from(&palette)
+    })
+}
 
-/// Section accent palette from `brand/theme.rs` (one per section).
-pub const ACCENTS: [(u8, u8, u8); 6] = [
-    TITLE,              // green / aqua
-    THIRD,              // cyan
-    MARK,               // rose / orange
-    CHANGED,            // yellow
-    (0x89, 0xdd, 0xff), // blue
-    (0xfc, 0xc5, 0xe9), // magenta
-];
+thread_local! {
+    // Installed only between UI messages. Paint callbacks never parse or lock a file.
+    static COLORS: Cell<RgbTheme> = Cell::new(standalone());
+    static MOTION: Cell<Option<Transition>> = const { Cell::new(None) };
+}
+
+/// Snapshot for this UI thread.
+pub(crate) fn colors() -> RgbTheme { COLORS.get() }
+
+/// Install a validated replacement, or restore the app's own colors on deletion.
+pub fn refresh(updates: &Updates) -> bool { change(updates, false) }
+
+/// Retarget only on an actual update. The controller probe stays immediate.
+pub fn change(updates: &Updates, animate: bool) -> bool {
+    let Some((snapshot, start)) = updates.take_timed() else {
+        return false;
+    };
+    let next = snapshot.as_ref().map_or_else(standalone, |(_, theme)| RgbTheme::from(theme));
+    let old = COLORS.replace(next);
+    MOTION.set(
+        if animate && start.elapsed() < moontourist_theme::transition::DURATION {
+            Transition::new(old, next, start)
+        } else {
+            None
+        },
+    );
+    old != next
+}
+
+/// Whether the frame clock still owes the renderer a color update.
+pub fn moving() -> bool { MOTION.get().is_some() }
+
+/// Advance one frame without touching the layout engine or file watcher.
+pub fn step(now: Instant) {
+    if let Some(motion) = MOTION.get() {
+        let (frame, more) = motion.frame(now);
+        COLORS.set(frame);
+        if !more {
+            MOTION.set(None);
+        }
+    }
+}
+
+/// Settle immediately if the manager cannot start the frame clock.
+pub fn finish() { step(Instant::now() + moontourist_theme::transition::DURATION); }
+
+/// Check Windows' animation preference once per selection.
+pub fn motion_enabled() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut enabled = windows::core::BOOL::default();
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL to the live output value.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut enabled).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_ok() && enabled.as_bool()
+}
+
+/// Accent for borders explicitly configured to follow the desktop.
+pub fn accent() -> (u8, u8, u8) { colors().title }
+
+/// Run the finite suite compatibility check without starting the desktop manager.
+pub fn probe(count: usize) -> bool {
+    moontourist_theme::watch::probe(count, |updates| {
+        refresh(updates);
+        Some(colors())
+    })
+    .is_ok()
+}
+
+pub(crate) fn accents() -> [(u8, u8, u8); 6] {
+    let c = colors();
+    [c.title, c.third, c.mark, c.changed, c.blue, c.magenta]
+}
 
 /// Converts an RGB tuple to a Win32 `COLORREF` (`0x00BBGGRR`).
 #[must_use]
@@ -96,8 +150,8 @@ mod tests {
 
     #[test]
     fn colorref_packs_rgb_in_windows_order() {
-        assert_eq!(colorref(BG).0, 0x0028_1e1a);
-        assert_eq!(colorref(TITLE).0, 0x00c7_e45d);
-        assert_eq!(bgra(TITLE), [0xc7, 0xe4, 0x5d, 0xff]);
+        assert_eq!(colorref(colors().bg).0, 0x0028_1e1a);
+        assert_eq!(colorref(colors().title).0, 0x00c7_e45d);
+        assert_eq!(bgra(colors().title), [0xc7, 0xe4, 0x5d, 0xff]);
     }
 }

@@ -33,7 +33,7 @@ use std::process::ExitCode;
 use ripple_core::common::config::{Config, DEFAULT_CONFIG, config_file};
 use ripple_win32::events::{self, Event, Flow, Signaller};
 use ripple_win32::tray::Tray;
-use ripple_win32::{process, startup};
+use ripple_win32::{process, startup, theme};
 use tracing_subscriber::EnvFilter;
 
 use crate::hotkeys::Bindings;
@@ -52,6 +52,9 @@ const TRAY_SETTINGS: u32 = 8;
 const TRAY_LAST: u32 = 9;
 const TRAY_NEXT: u32 = 10;
 const TRAY_OVERVIEW: u32 = 11;
+const PALETTE_CHANGED: u32 = 12;
+const TRAY_LAUNCHER: u32 = 13;
+const TRAY_RESTORE: u32 = 14;
 
 /// The tray's label for starting with Windows, a toggle.
 fn startup_label(on: bool) -> &'static str {
@@ -67,7 +70,7 @@ fn start_logging() {
     let filter = EnvFilter::try_from_env("RIPPLE_LOG")
         .unwrap_or_else(|_| EnvFilter::new("ripple=info,ripple_win32=info,ripple_core=warn"));
     let builder = tracing_subscriber::fmt().with_env_filter(filter).with_target(false);
-    if ripple_win32::attach_console() {
+    if !std::env::args_os().any(|arg| arg == "--fjord-session") && ripple_win32::attach_console() {
         builder.init();
         return;
     }
@@ -79,7 +82,7 @@ fn start_logging() {
     match file {
         Some(file) => builder.with_ansi(false).with_writer(std::sync::Mutex::new(file)).init(),
         // Handles the program that started ripple passed it, if any.
-        None => builder.init(),
+        None => builder.with_writer(std::io::stderr).init(),
     }
 }
 
@@ -101,25 +104,73 @@ fn claim_only(dry_run: bool) -> Result<Option<process::Only>, ()> {
     only.map(Some).ok_or(())
 }
 
-/// Runs the Windows entry point with the current process arguments.
-pub fn launch() -> ExitCode {
-    start_logging();
-    ripple_win32::make_dpi_aware();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+fn configure_hyper(args: &[String]) -> Result<(), ()> {
+    let Some(index) = args.iter().position(|arg| arg == "--fjord-hyper") else {
+        return Ok(());
+    };
+    let key = args
+        .get(index + 1)
+        .and_then(|value| ripple_win32::hyper::Hyper::parse(value))
+        .ok_or(())?;
+    hotkeys::SUITE_KEY.set(key).map_err(|_| ())
+}
+
+fn confirm_session(hotkeys: Option<&Bindings>, signaller: Signaller) -> bool {
+    hotkeys.is_some_and(Bindings::owns_hyper)
+        && ripple_win32::hyper::suite_ready(move || {
+            let _ = signaller.signal(TRAY_QUIT);
+        })
+        .is_ok()
+}
+
+fn try_oneshot(args: &[String]) -> Option<ExitCode> {
+    if args.first().map(String::as_str) == Some("--theme-probe-v1") {
+        let ok = args.get(1).and_then(|n| n.parse().ok()).is_some_and(theme::probe);
+        return Some(if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     if args.iter().any(|arg| arg == "--restore") {
+        start_logging();
+        ripple_win32::make_dpi_aware();
         let moved = rescue::restore_all();
         tracing::info!(moved, "brought windows back on screen");
-        return ExitCode::SUCCESS;
+        return Some(ExitCode::SUCCESS);
     }
     if args.iter().any(|arg| arg == "--settings") {
-        return settings::run(config_path(&args));
+        start_logging();
+        ripple_win32::make_dpi_aware();
+        return Some(settings::run(config_path(args)));
     }
+    None
+}
+
+/// Runs the Windows entry point with the current process arguments.
+pub fn launch() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    launch_with_args(&args)
+}
+
+/// Runs the Windows entry point with explicit arguments (excluding `argv[0]`).
+pub fn launch_with_args(args: &[String]) -> ExitCode {
+    if let Some(code) = try_oneshot(args) {
+        return code;
+    }
+    start_logging();
+    ripple_win32::make_dpi_aware();
+    let suite = args.windows(2).any(|pair| pair == ["--fjord-session", "1"]);
     let dry_run = args.iter().any(|arg| arg == "--dry-run");
     let Ok(only) = claim_only(dry_run) else {
         return ExitCode::FAILURE;
     };
-    let path = config_path(&args);
-    let config = load_config(&path);
+    let path = config_path(args);
+    if configure_hyper(args).is_err() {
+        tracing::error!("invalid fjord Hyper key");
+        return ExitCode::FAILURE;
+    }
+    let config = hotkeys::suite_config(load_config(&path), hotkeys::SUITE_KEY.get().copied());
     let keys = config.keys.clone();
     let caps_lock = config.settings.caps_lock;
     let mut manager = Manager::new(config, path.clone(), dry_run);
@@ -127,7 +178,17 @@ pub fn launch() -> ExitCode {
     manager.open_pipe(if dry_run { "ripple-dry-run" } else { "ripple" });
     let mut hotkeys = Some(Bindings::register(&keys, caps_lock));
     config_watch::watch(path.clone(), Signaller::for_this_thread());
-    let tray = show_tray(dry_run);
+    let tray = show_tray(dry_run, suite);
+    let signaller = Signaller::for_this_thread();
+    let changes = theme::Updates::start(move || {
+        let _ = signaller.signal(PALETTE_CHANGED);
+    });
+    if suite && !confirm_session(hotkeys.as_ref(), signaller) {
+        drop(hotkeys);
+        manager.release_all();
+        events::finished();
+        return ExitCode::FAILURE;
+    }
     if dry_run {
         tracing::info!("dry run: nothing will move; press Ctrl+C here to stop");
     } else {
@@ -138,12 +199,31 @@ pub fn launch() -> ExitCode {
     // and then ripple exits with an error.
     let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
         events::run(|event| {
+            if matches!(event, Event::Signal(PALETTE_CHANGED)) {
+                if changes.as_ref().is_some_and(|updates| {
+                    theme::change(updates, manager.palette_visible() && theme::motion_enabled())
+                }) {
+                    if let Some(icon) = &tray {
+                        icon.recolor();
+                    }
+                    manager.recolor();
+                }
+                return Flow::Continue;
+            }
             if matches!(event, Event::Signal(manager::FRAME)) {
                 manager.frame();
                 return Flow::Continue;
             }
             let pointer_only = matches!(event, Event::PointerMoved(..));
-            let flow = dispatch(event, &path, dry_run, &mut manager, &mut hotkeys, tray.as_ref());
+            let flow = dispatch(
+                event,
+                &path,
+                dry_run,
+                suite,
+                &mut manager,
+                &mut hotkeys,
+                tray.as_ref(),
+            );
             if manager.take_reload_request() {
                 reload(&path, &mut manager, &mut hotkeys);
             }
@@ -176,12 +256,22 @@ fn dispatch(
     event: Event,
     path: &Path,
     dry_run: bool,
+    suite: bool,
     manager: &mut Manager,
     hotkeys: &mut Option<Bindings>,
     tray: Option<&Tray>,
 ) -> Flow {
     use ripple_core::commands::{WmCmd, WmCommand};
     match event {
+        Event::Signal(TRAY_LAUNCHER) => {
+            summon_launcher();
+            Flow::Continue
+        }
+        Event::Signal(TRAY_RESTORE) => {
+            let moved = rescue::restore_all();
+            tracing::info!(moved, "restored windows from tray");
+            Flow::Continue
+        }
         Event::Signal(TRAY_LAST) => manager.run(WmCommand::Wm(WmCmd::SwitchToLastWorkspace)),
         Event::Signal(TRAY_NEXT) => manager.run(WmCommand::Wm(WmCmd::NextWorkspace)),
         Event::Signal(TRAY_OVERVIEW) => manager.run(WmCommand::Wm(WmCmd::ShowMissionControlAll)),
@@ -204,7 +294,12 @@ fn dispatch(
             settings::open_child(path);
             Flow::Continue
         }
-        Event::Signal(TRAY_QUIT) => Flow::Quit,
+        Event::Signal(TRAY_QUIT) => {
+            if suite {
+                quit_suite_companions();
+            }
+            Flow::Quit
+        }
         Event::Signal(manager::PIPE) => manager.answer_requests(),
         Event::Signal(TRAY_STARTUP) => {
             let on = toggle_startup(dry_run);
@@ -257,6 +352,7 @@ fn reload(path: &Path, manager: &mut Manager, hotkeys: &mut Option<Bindings>) {
             return;
         }
     };
+    let config = hotkeys::suite_config(config, hotkeys::SUITE_KEY.get().copied());
     let issues = config.validate();
     if !issues.is_empty() {
         tracing::warn!("kept the running config: {}", issues.join("; "));
@@ -274,12 +370,52 @@ fn reload(path: &Path, manager: &mut Manager, hotkeys: &mut Option<Bindings>) {
     tracing::info!("reloaded the config");
 }
 
-/// Shows the tray icon and its menu.
-fn show_tray(dry_run: bool) -> Option<Tray> {
+fn is_fjord_exe() -> bool {
+    std::env::current_exe()
+        .is_ok_and(|path| path.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("fjord")))
+}
+
+fn summon_launcher() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = if exe.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("fjord")) {
+        let mut c = std::process::Command::new(&exe);
+        c.args(["--internal-launcher", "--summon"]);
+        c
+    } else if let Some(dir) = exe.parent() {
+        let mut c = std::process::Command::new(dir.join("jolt.exe"));
+        c.arg("--summon");
+        c
+    } else {
+        return;
+    };
+    let _ = cmd.spawn();
+}
+
+fn quit_suite_companions() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if exe.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("fjord")) {
+        let _ = std::process::Command::new(&exe).args(["--internal-bar", "--quit"]).spawn();
+        let _ = std::process::Command::new(&exe).args(["--internal-launcher", "--quit"]).spawn();
+    } else if let Some(dir) = exe.parent() {
+        let _ = std::process::Command::new(dir.join("yamato.exe")).arg("--quit").spawn();
+        let _ = std::process::Command::new(dir.join("jolt.exe")).arg("--quit").spawn();
+    }
+}
+
+/// Shows the tray icon and its menu. Under fjord, displays the single unified `[f] fjord` tray
+/// icon and menu for the whole desktop suite.
+fn show_tray(dry_run: bool, suite: bool) -> Option<Tray> {
+    let fjord = suite || is_fjord_exe();
     let wave = std::env::current_exe()
         .is_ok_and(|path| path.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("wave")));
-    let (app, title) = if wave {
-        ("wave", "[~] wave")
+    let (app, title) = if fjord {
+        ("fjord", "[f] fjord")
+    } else if wave {
+        ("wave", "[w] wave")
     } else {
         ("ripple", "[r] ripple")
     };
@@ -288,18 +424,34 @@ fn show_tray(dry_run: bool) -> Option<Tray> {
     } else {
         app.to_owned()
     };
-    let tray = Tray::show(&tip, title, &[
-        (TRAY_LAST, "last workspace"),
-        (TRAY_NEXT, "next workspace"),
-        (TRAY_OVERVIEW, "workspace overview"),
-        (TRAY_SETTINGS, "settings"),
-        (TRAY_RELOAD, "reload config"),
-        (TRAY_EDIT, "edit config"),
-        (TRAY_STARTUP, startup_label(startup::is_on())),
-        (TRAY_QUIT, "quit"),
-    ]);
+    let startup_text = startup_label(startup::is_on());
+    let tray = if fjord {
+        Tray::show(&tip, title, &[
+            (TRAY_LAUNCHER, "open launcher"),
+            (TRAY_OVERVIEW, "workspace overview"),
+            (TRAY_LAST, "last workspace"),
+            (TRAY_NEXT, "next workspace"),
+            (TRAY_SETTINGS, "settings"),
+            (TRAY_RELOAD, "reload config"),
+            (TRAY_EDIT, "edit config"),
+            (TRAY_RESTORE, "restore windows"),
+            (TRAY_STARTUP, startup_text),
+            (TRAY_QUIT, "quit fjord"),
+        ])
+    } else {
+        Tray::show(&tip, title, &[
+            (TRAY_LAST, "last workspace"),
+            (TRAY_NEXT, "next workspace"),
+            (TRAY_OVERVIEW, "workspace overview"),
+            (TRAY_SETTINGS, "settings"),
+            (TRAY_RELOAD, "reload config"),
+            (TRAY_EDIT, "edit config"),
+            (TRAY_STARTUP, startup_text),
+            (TRAY_QUIT, "quit"),
+        ])
+    };
     if tray.is_none() {
-        tracing::warn!("no tray icon; stop ripple with Ctrl+C in its console");
+        tracing::warn!("no tray icon; stop {app} with Ctrl+C in its console");
     }
     tray
 }

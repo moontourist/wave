@@ -28,11 +28,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW,
-    WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_THICKFRAME,
+    IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL,
+    WM_PAINT, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, w};
 
@@ -133,12 +133,19 @@ pub fn run(
         | WS_MINIMIZEBOX
         | WS_MAXIMIZEBOX
         | WS_CLIPCHILDREN;
+    let is_fjord = std::env::current_exe()
+        .is_ok_and(|path| path.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("fjord")));
+    let title = if is_fjord {
+        w!("[f] fjord settings")
+    } else {
+        w!("[w] wave settings")
+    };
     // SAFETY: class is registered and all strings are static.
     let hwnd = unsafe {
         CreateWindowExW(
             windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
             class_name,
-            w!("[r] ripple settings"),
+            title,
             style,
             140,
             100,
@@ -155,7 +162,13 @@ pub fn run(
         return false;
     };
 
-    apply_dark_chrome(hwnd);
+    let target = hwnd.0.addr();
+    let changes = theme::Updates::start(move || {
+        let hwnd = HWND(std::ptr::with_exposed_provenance_mut(target));
+        // SAFETY: posts a wake with no pointers to our settings window.
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_APP, WPARAM(0), LPARAM(0)) };
+    });
+    apply_chrome(hwnd);
 
     // Sync to the monitor's actual DPI and scale the initial window size.
     // SAFETY: `hwnd` is our newly created window.
@@ -190,6 +203,13 @@ pub fn run(
         if status.0 <= 0 {
             break;
         }
+        if msg.message == WM_APP && msg.hwnd == hwnd {
+            if changes.as_ref().is_some_and(theme::refresh) {
+                apply_chrome(hwnd);
+                invalidate(hwnd);
+            }
+            continue;
+        }
         // SAFETY: translates virtual-key messages into character messages for text fields.
         let _ = unsafe { TranslateMessage(&raw const msg) };
         // SAFETY: dispatches the message to our window procedure.
@@ -200,9 +220,12 @@ pub fn run(
     true
 }
 
-/// Applies Poimandres colors to the Win32 title bar and frame on Windows 11.
-fn apply_dark_chrome(hwnd: HWND) {
-    let dark = BOOL(1);
+/// Applies the current palette to the title bar and frame on Windows 11.
+fn apply_chrome(hwnd: HWND) {
+    let (r, g, b) = theme::colors().bg;
+    let dark = BOOL(i32::from(
+        299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) < 128_000,
+    ));
     // SAFETY: `dark` is a valid `BOOL` for `DWMWA_USE_IMMERSIVE_DARK_MODE`.
     let _ = unsafe {
         DwmSetWindowAttribute(
@@ -212,7 +235,7 @@ fn apply_dark_chrome(hwnd: HWND) {
             u32::try_from(size_of::<BOOL>()).unwrap_or(0),
         )
     };
-    let caption = colorref(theme::SUNKEN);
+    let caption = colorref(theme::colors().sunken);
     // SAFETY: `caption` is a valid `COLORREF` for `DWMWA_CAPTION_COLOR`.
     let _ = unsafe {
         DwmSetWindowAttribute(
@@ -222,7 +245,7 @@ fn apply_dark_chrome(hwnd: HWND) {
             u32::try_from(size_of::<windows::Win32::Foundation::COLORREF>()).unwrap_or(0),
         )
     };
-    let text = colorref(theme::TEXT);
+    let text = colorref(theme::colors().text);
     // SAFETY: `text` is a valid `COLORREF` for `DWMWA_TEXT_COLOR`.
     let _ = unsafe {
         DwmSetWindowAttribute(
@@ -232,7 +255,7 @@ fn apply_dark_chrome(hwnd: HWND) {
             u32::try_from(size_of::<windows::Win32::Foundation::COLORREF>()).unwrap_or(0),
         )
     };
-    let border = colorref(theme::LINE);
+    let border = colorref(theme::colors().line);
     // SAFETY: `border` is a valid `COLORREF` for `DWMWA_BORDER_COLOR`.
     let _ = unsafe {
         DwmSetWindowAttribute(
@@ -591,7 +614,7 @@ fn draw_scene(dc: HDC, width: i32, height: i32, state: &mut WindowState) {
         right: width,
         bottom: height,
     };
-    fill(dc, full, theme::BG);
+    fill(dc, full, theme::colors().bg);
 
     let dpi = state.dpi;
     let font_regular = mono_font(sc(14, dpi), false);
@@ -625,7 +648,7 @@ fn draw_header_button(
     target: Target,
     hits: &mut Vec<HitBox>,
 ) {
-    fill(dc, rect, theme::BG);
+    fill(dc, rect, theme::colors().bg);
     frame(dc, rect, border);
     draw_text(
         dc,
@@ -641,6 +664,19 @@ fn draw_header_button(
     hits.push(HitBox { rect, target });
 }
 
+fn is_fjord_exe() -> bool {
+    std::env::current_exe()
+        .is_ok_and(|path| path.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("fjord")))
+}
+
+fn brand_header() -> (&'static str, &'static str) {
+    if is_fjord_exe() {
+        ("f", " fjord")
+    } else {
+        ("w", " wave")
+    }
+}
+
 fn draw_header(
     dc: HDC,
     width: i32,
@@ -648,6 +684,7 @@ fn draw_header(
     font_bold: windows::Win32::Graphics::Gdi::HFONT,
     font_regular: windows::Win32::Graphics::Gdi::HFONT,
 ) {
+    let c = theme::colors();
     let dpi = state.dpi;
     let header_h = sc(HEADER_H, dpi);
     let pad = sc(16, dpi);
@@ -660,7 +697,7 @@ fn draw_header(
             right: width,
             bottom: header_h,
         },
-        theme::SUNKEN,
+        c.sunken,
     );
     fill(
         dc,
@@ -670,17 +707,18 @@ fn draw_header(
             right: width,
             bottom: header_h,
         },
-        theme::LINE,
+        c.line,
     );
 
-    // SAFETY: selects bold font for the `[r] ripple` brand header.
+    let (mark_letter, brand_name) = brand_header();
+    // SAFETY: selects bold font for the brand header.
     let _ = unsafe { SelectObject(dc, HGDIOBJ(font_bold.0)) };
     let mut x = pad;
     for (part, color) in [
-        ("[", theme::TITLE),
-        ("r", theme::MARK),
-        ("]", theme::TITLE),
-        (" ripple", theme::TITLE),
+        ("[", c.title),
+        (mark_letter, c.mark),
+        ("]", c.title),
+        (brand_name, c.title),
     ] {
         let w = measure_text(dc, part);
         draw_text(
@@ -708,7 +746,7 @@ fn draw_header(
             bottom: header_h,
         },
         "settings",
-        theme::DIM,
+        c.muted,
     );
 
     let reload_label = "[reload]";
@@ -733,8 +771,8 @@ fn draw_header(
         dc,
         reload_rect,
         reload_label,
-        theme::EDGE,
-        theme::THIRD,
+        c.edge,
+        c.third,
         Target::Reload,
         &mut state.hits,
     );
@@ -742,8 +780,8 @@ fn draw_header(
         dc,
         save_rect,
         save_label,
-        if dirty { theme::CHANGED } else { theme::EDGE },
-        if dirty { theme::CHANGED } else { theme::TITLE },
+        if dirty { c.changed } else { c.edge },
+        if dirty { c.changed } else { c.title },
         Target::Save,
         &mut state.hits,
     );
@@ -766,7 +804,7 @@ fn draw_sidebar(
         right: sidebar_w,
         bottom: height - status_h,
     };
-    fill(dc, sidebar, theme::SUNKEN);
+    fill(dc, sidebar, theme::colors().sunken);
     fill(
         dc,
         RECT {
@@ -775,7 +813,7 @@ fn draw_sidebar(
             right: sidebar_w,
             bottom: height - status_h,
         },
-        theme::LINE,
+        theme::colors().line,
     );
 
     let active = state.model.section();
@@ -792,7 +830,7 @@ fn draw_sidebar(
         };
         let is_active = section == active;
         if is_active {
-            fill(dc, row_rect, theme::RAISED);
+            fill(dc, row_rect, theme::colors().raised);
             fill(
                 dc,
                 RECT {
@@ -801,7 +839,7 @@ fn draw_sidebar(
                     right: row_rect.left + 2,
                     bottom: row_rect.bottom,
                 },
-                theme::MARK,
+                theme::colors().mark,
             );
             // SAFETY: selects bold font for the active tab.
             let _ = unsafe { SelectObject(dc, HGDIOBJ(font_bold.0)) };
@@ -819,9 +857,9 @@ fn draw_sidebar(
             },
             title,
             if is_active {
-                theme::MARK
+                theme::colors().mark
             } else {
-                theme::SUBTLE
+                theme::colors().subtle
             },
         );
         state.hits.push(HitBox {
@@ -840,8 +878,8 @@ fn draw_group_chrome(
     accent: (u8, u8, u8),
     font_bold: windows::Win32::Graphics::Gdi::HFONT,
 ) {
-    fill(dc, box_rect, theme::SUNKEN);
-    frame(dc, box_rect, theme::LINE);
+    fill(dc, box_rect, theme::colors().sunken);
+    frame(dc, box_rect, theme::colors().line);
     fill(
         dc,
         RECT {
@@ -873,7 +911,7 @@ fn draw_group_chrome(
             right: box_rect.right - 1,
             bottom: box_rect.top + group_header_h + 1,
         },
-        theme::FAINT,
+        theme::colors().faint,
     );
 }
 
@@ -886,7 +924,7 @@ fn draw_setting_row(
     hits: &mut Vec<HitBox>,
 ) {
     if is_focused {
-        fill(dc, row_rect, theme::RAISED);
+        fill(dc, row_rect, theme::colors().raised);
         fill(
             dc,
             RECT {
@@ -895,16 +933,16 @@ fn draw_setting_row(
                 right: row_rect.left + 2,
                 bottom: row_rect.bottom,
             },
-            theme::THIRD,
+            theme::colors().third,
         );
     }
     let label_right = row_rect.left + ((row_rect.right - row_rect.left) * 48 / 100);
     let title_color = if !row.enabled {
-        theme::DIM
+        theme::colors().muted
     } else if is_focused {
-        theme::TEXT
+        theme::colors().text
     } else {
-        theme::SUBTLE
+        theme::colors().subtle
     };
     draw_text(
         dc,
@@ -955,10 +993,11 @@ fn draw_content(
     let rows = state.model.rows();
     let focused = state.model.focused_row();
     let section_idx = state.model.section().index();
-    let accent = theme::ACCENTS
-        .get(section_idx % theme::ACCENTS.len())
+    let accents = theme::accents();
+    let accent = accents
+        .get(section_idx % accents.len())
         .copied()
-        .unwrap_or(theme::TITLE);
+        .unwrap_or(theme::colors().title);
 
     let mut groups: Vec<(String, Vec<(usize, SettingRow)>)> = Vec::new();
     for (idx, row) in rows.into_iter().enumerate() {
@@ -1048,7 +1087,11 @@ fn draw_stepper(
         right: val_rect.right + 4 + btn_w,
         bottom: rect.bottom,
     };
-    let btn_color = if enabled { theme::THIRD } else { theme::DIM };
+    let btn_color = if enabled {
+        theme::colors().third
+    } else {
+        theme::colors().muted
+    };
     draw_text(dc, minus_rect, "[-]", btn_color);
     draw_text(dc, val_rect, label, val_color);
     draw_text(dc, plus_rect, "[+]", btn_color);
@@ -1091,9 +1134,9 @@ fn draw_choice_control(
                 bottom: rect.bottom,
             };
             let color = if enabled && chosen {
-                theme::CHANGED
+                theme::colors().changed
             } else {
-                theme::DIM
+                theme::colors().muted
             };
             draw_text(dc, hit, &text, color);
             if enabled {
@@ -1107,7 +1150,11 @@ fn draw_choice_control(
     } else {
         let chosen_label = options.get(selected).map_or("", String::as_str);
         let label = format!("[{chosen_label}]");
-        let val_color = if enabled { theme::CHANGED } else { theme::DIM };
+        let val_color = if enabled {
+            theme::colors().changed
+        } else {
+            theme::colors().muted
+        };
         draw_stepper(dc, rect, row_index, &label, val_color, enabled, hits);
     }
 }
@@ -1124,11 +1171,11 @@ fn draw_control(
         RowControl::Bool(on) => {
             let text = if *on { "[x]" } else { "[ ]" };
             let color = if !row.enabled {
-                theme::DIM
+                theme::colors().muted
             } else if *on {
-                theme::OK
+                theme::colors().ok
             } else {
-                theme::EDGE
+                theme::colors().edge
             };
             let w = measure_text(dc, text) + 12;
             let hit = RECT {
@@ -1150,7 +1197,11 @@ fn draw_control(
         }
         RowControl::Number { value, integer, unit, .. } => {
             let formatted = format_number(*value, *integer, unit);
-            let val_color = if row.enabled { theme::TEXT } else { theme::DIM };
+            let val_color = if row.enabled {
+                theme::colors().text
+            } else {
+                theme::colors().muted
+            };
             draw_stepper(dc, rect, row_index, &formatted, val_color, row.enabled, hits);
         }
         RowControl::Text(text) => {
@@ -1160,16 +1211,16 @@ fn draw_control(
                 right: (rect.left + 200).min(rect.right),
                 bottom: rect.bottom - 4,
             };
-            fill(dc, field_rect, theme::BG);
+            fill(dc, field_rect, theme::colors().bg);
             frame(
                 dc,
                 field_rect,
                 if !row.enabled {
-                    theme::FAINT
+                    theme::colors().faint
                 } else if is_focused {
-                    theme::THIRD
+                    theme::colors().third
                 } else {
-                    theme::EDGE
+                    theme::colors().edge
                 },
             );
             let shown = if is_focused && row.enabled {
@@ -1186,7 +1237,11 @@ fn draw_control(
                     bottom: field_rect.bottom,
                 },
                 &shown,
-                if row.enabled { theme::TEXT } else { theme::DIM },
+                if row.enabled {
+                    theme::colors().text
+                } else {
+                    theme::colors().muted
+                },
             );
         }
     }
@@ -1210,7 +1265,7 @@ fn draw_status_bar(
     // Clears the content viewport clip so the status bar paints across the full width.
     // SAFETY: clears the clip region on `mem_dc`.
     let _ = unsafe { windows::Win32::Graphics::Gdi::SelectClipRgn(dc, None) };
-    fill(dc, bar, theme::SUNKEN);
+    fill(dc, bar, theme::colors().sunken);
     fill(
         dc,
         RECT {
@@ -1219,15 +1274,15 @@ fn draw_status_bar(
             right: width,
             bottom: bar.top + 1,
         },
-        theme::LINE,
+        theme::colors().line,
     );
     // SAFETY: selects compact font for status text.
     let _ = unsafe { SelectObject(dc, HGDIOBJ(font_small.0)) };
     let status = state.model.status();
     let color = match status.kind {
-        StatusKind::Info => theme::DIM,
-        StatusKind::Ok => theme::OK,
-        StatusKind::Error => theme::ERROR,
+        StatusKind::Info => theme::colors().muted,
+        StatusKind::Ok => theme::colors().ok,
+        StatusKind::Error => theme::colors().error,
     };
     draw_text(
         dc,

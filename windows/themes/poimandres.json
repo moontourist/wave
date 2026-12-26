@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "poimandres",
+  "tokens": {
+    "bg-primary": "#1a1e28",
+    "bg-sunken": "#161a22",
+    "bg-raised": "#292e3a",
+    "text-primary": "#a6accd",
+    "text-subtle": "#9ca2c1",
+    "text-muted": "#858aa6",
+    "border-primary": "#5c6175",
+    "border-muted": "#414555",
+    "border-secondary": "#2d323f",
+    "accent-primary": "#5de4c7",
+    "accent-secondary": "#e5a9ae",
+    "accent-tertiary": "#add7ff",
+    "changed": "#fffac2",
+    "color-error": "#d0679d",
+    "color-success": "#5de4c7",
+    "color-warning": "#fffac2",
+    "red": "#d0679d",
+    "orange": "#e5a9ae",
+    "yellow": "#fffac2",
+    "green": "#5de4c7",
+    "cyan": "#add7ff",
+    "blue": "#89ddff",
+    "magenta": "#fcc5e9"
+  }
+}

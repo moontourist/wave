@@ -6,7 +6,23 @@ use ripple_core::commands::WmCommand;
 use ripple_core::common::config::{CapsLockSettings, CapsLockTap, Config};
 use ripple_core::hotkey::{Hotkey, KeyCode, Modifiers};
 use ripple_win32::events::Hotkeys;
-use ripple_win32::hyper::{HyperKey, Tap};
+use ripple_win32::hyper::{Hyper, HyperKey, Tap};
+
+// Set exactly once before registering keys. Binding mode changes and reloads keep
+// using the same source without ever writing to the standalone configuration.
+pub(crate) static SUITE_KEY: std::sync::OnceLock<Hyper> = std::sync::OnceLock::new();
+
+pub(crate) fn suite_config(mut config: Config, key: Option<Hyper>) -> Config {
+    if key.is_some() {
+        config.settings.caps_lock.hyper = true;
+        config.settings.caps_lock.tap = CapsLockTap::Nothing;
+        let border = &mut config.settings.ui.borders;
+        if border.enabled && border.active_color == "system" {
+            border.active_color = "theme".into();
+        }
+    }
+    config
+}
 
 /// Shortcuts Windows needs for itself. Taking them would leave no way to switch apps (Alt+Tab, in
 /// either direction), close one, or lock the PC, so ripple skips any binding that asks for them.
@@ -24,7 +40,7 @@ fn is_reserved(hotkey: &Hotkey) -> bool {
 pub(crate) struct Bindings {
     commands: Vec<WmCommand>,
     _registered: Hotkeys,
-    _hyper: Option<HyperKey>,
+    hyper: Option<HyperKey>,
 }
 
 /// The Caps Lock setting's tap, as the hook takes it.
@@ -108,10 +124,11 @@ impl Bindings {
         let hyper_key = if hyper.is_empty() {
             None
         } else {
-            match HyperKey::install(&hyper, tap(caps_lock.tap)) {
+            let source = SUITE_KEY.get().copied().unwrap_or_default();
+            match HyperKey::install_source(&hyper, tap(caps_lock.tap), source) {
                 Ok(key) => Some(key),
                 Err(error) => {
-                    tracing::warn!(%error, "couldn't take over Caps Lock; Hyper bindings won't work");
+                    tracing::warn!(%error, ?source, "couldn't take over the Hyper key");
                     None
                 }
             }
@@ -124,9 +141,11 @@ impl Bindings {
         Self {
             commands,
             _registered: registered,
-            _hyper: hyper_key,
+            hyper: hyper_key,
         }
     }
+
+    pub(crate) fn owns_hyper(&self) -> bool { self.hyper.is_some() }
 
     /// The command for the hotkey registered under `id`.
     pub(crate) fn command(&self, id: i32) -> Option<WmCommand> {
@@ -166,6 +185,22 @@ mod tests {
         assert!(reserved("Alt + Shift + Tab"));
         assert!(!reserved("Ctrl + Tab"));
         assert!(!reserved("Alt + H"));
+    }
+
+    #[test]
+    fn suite_overrides_are_selective() {
+        let mut config = Config::default();
+        config.settings.caps_lock.hyper = false;
+        assert!(!suite_config(config.clone(), None).settings.caps_lock.hyper);
+        let mut config = suite_config(config, Some(Hyper::Menu));
+        assert!(config.settings.caps_lock.hyper);
+        assert!(matches!(config.settings.caps_lock.tap, CapsLockTap::Nothing));
+        assert_eq!(config.settings.ui.borders.active_color, "theme");
+        config.settings.ui.borders.active_color = "#123456".into();
+        assert_eq!(
+            suite_config(config, Some(Hyper::F13)).settings.ui.borders.active_color,
+            "#123456"
+        );
     }
 
     #[test]

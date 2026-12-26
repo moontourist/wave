@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "fjord",
+  "tokens": {
+    "bg-primary": "#005293",
+    "bg-sunken": "#003a6d",
+    "bg-raised": "#075b9d",
+    "text-primary": "#ffffff",
+    "text-subtle": "#d9f1ff",
+    "text-muted": "#badcff",
+    "border-primary": "#79b4e4",
+    "border-muted": "#4286bc",
+    "border-secondary": "#236ca6",
+    "accent-primary": "#adf0ff",
+    "accent-secondary": "#fecb00",
+    "accent-tertiary": "#91d4ff",
+    "changed": "#ffc687",
+    "color-error": "#ffb9b5",
+    "color-success": "#8afac8",
+    "color-warning": "#fecb00",
+    "red": "#ffb9b5",
+    "orange": "#ffc687",
+    "yellow": "#fecb00",
+    "green": "#8afac8",
+    "cyan": "#adf0ff",
+    "blue": "#91d4ff",
+    "magenta": "#f2caff"
+  }
+}

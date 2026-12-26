@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "tokyo-night",
+  "tokens": {
+    "bg-primary": "#1a1b26",
+    "bg-sunken": "#161721",
+    "bg-raised": "#2a2b39",
+    "text-primary": "#c0caf5",
+    "text-subtle": "#98a0c3",
+    "text-muted": "#8288a7",
+    "border-primary": "#5a5f76",
+    "border-muted": "#404355",
+    "border-secondary": "#2d303e",
+    "accent-primary": "#7aa2f7",
+    "accent-secondary": "#bb9af7",
+    "accent-tertiary": "#7dcfff",
+    "changed": "#ed907d",
+    "color-error": "#f7768e",
+    "color-success": "#9ece6a",
+    "color-warning": "#e0af68",
+    "red": "#f7768e",
+    "orange": "#ed907d",
+    "yellow": "#e0af68",
+    "green": "#9ece6a",
+    "cyan": "#7dcfff",
+    "blue": "#7aa2f7",
+    "magenta": "#bb9af7"
+  }
+}

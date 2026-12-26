@@ -333,6 +333,10 @@ impl Manager {
     /// Places the frames due now, and stops the clock once the motion is done.
     pub(crate) fn frame(&mut self) {
         let now = Instant::now();
+        if ripple_win32::theme::moving() {
+            ripple_win32::theme::step(now);
+            self.repaint_palette();
+        }
         let slack = Duration::from_secs_f64(0.5 / self.wake_rate());
         if let Some(motion) = self.motion.as_mut() {
             let mut tick = std::mem::take(&mut self.tick);
@@ -358,6 +362,7 @@ impl Manager {
         let dragging = !self.dragging.is_empty();
         if let Some(clock) = &self.clock {
             let continuous = self.motion.is_some()
+                || ripple_win32::theme::moving()
                 || !self.fades.is_empty()
                 || outline_fading
                 || zooming
@@ -838,6 +843,46 @@ impl Manager {
     fn forget_fullscreen(&mut self, native: NativeId) {
         if self.fullscreen.remove(&native) && self.fullscreen.is_empty() {
             self.watch = None;
+        }
+    }
+
+    pub(crate) fn palette_visible(&self) -> bool {
+        let settings = &self.config.settings;
+        settings.animate
+            && settings.animation_duration > 0.0
+            && (self.overview.is_some()
+                || !self.stack_bars.is_empty()
+                || (settings.ui.borders.enabled
+                    && settings.ui.borders.active_color == "theme"
+                    && settings.ui.borders.width > 1.0
+                    && !self.windows.is_empty()))
+    }
+
+    /// Palette changes never invoke layout, move windows or reset the overview.
+    pub(crate) fn recolor(&mut self) {
+        if self.config.settings.ui.borders.active_color == "theme" {
+            // The native border already has a fade. Set its target once per selection.
+            self.paint_borders();
+        }
+        if ripple_win32::theme::moving() {
+            if self.run_clock(Duration::from_secs_f64(self.motion_fps().recip())) {
+                return;
+            }
+            ripple_win32::theme::finish();
+        }
+        self.repaint_palette();
+    }
+
+    fn repaint_palette(&mut self) {
+        if let Some(session) = &self.overview {
+            session.window.repaint();
+        }
+        for bar in &self.stack_bars {
+            bar.repaint();
+        }
+        if self.config.settings.ui.borders.active_color == "theme" {
+            let (r, g, b) = ripple_win32::theme::accent();
+            self.outlines.focus_color = Some(Border::Color(r, g, b));
         }
     }
 
@@ -1698,9 +1743,13 @@ fn border_palette(
     settings: &BorderSettings,
     accent: impl FnOnce() -> Option<(u8, u8, u8)>,
 ) -> (Border, Border) {
-    let color = (settings.enabled && settings.active_color == SYSTEM_COLOR)
-        .then(accent)
-        .flatten();
+    let color = if settings.enabled && settings.active_color == "theme" {
+        Some(ripple_win32::theme::accent())
+    } else {
+        (settings.enabled && settings.active_color == SYSTEM_COLOR)
+            .then(accent)
+            .flatten()
+    };
     (border(settings, true, color), border(settings, false, None))
 }
 
@@ -1720,7 +1769,7 @@ fn border(settings: &BorderSettings, focused: bool, accent: Option<(u8, u8, u8)>
     } else {
         &settings.inactive_color
     };
-    if color == SYSTEM_COLOR {
+    if color == SYSTEM_COLOR || (focused && color == "theme") {
         return match accent {
             Some((red, green, blue)) if focused => Border::Color(red, green, blue),
             Some(_) | None => Border::Default,
@@ -1808,6 +1857,16 @@ mod tests {
             ..BorderSettings::default()
         };
         let unexpected = || panic!("unnecessary accent lookup");
+        let mut shared = settings.clone();
+        shared.active_color = "theme".into();
+        assert_eq!(shared.validate(), Vec::<String>::new());
+        let (r, g, b) = ripple_win32::theme::accent();
+        assert_eq!(
+            border_palette(&shared, unexpected),
+            (Border::Color(r, g, b), Border::Default)
+        );
+        shared.inactive_color = "theme".into();
+        assert_eq!(shared.validate().len(), 1);
         assert_eq!(
             border_palette(&settings, unexpected),
             (Border::Color(0x12, 0x34, 0x56), Border::Default)

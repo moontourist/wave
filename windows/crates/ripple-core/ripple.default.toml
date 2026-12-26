@@ -268,7 +268,7 @@ enabled = true
 width = 2.0
 # Not used on Windows, which rounds window corners itself.
 radius = 16.4
-# The focused window's border, as "#rrggbb", or "system" for the Windows accent color
+# Focused border. Use "#rrggbb", "system" for the Windows accent, or "theme" for the shared accent.
 active_color = "system"
 # The other windows' border, or "system" for the color Windows draws on its own
 inactive_color = "system"

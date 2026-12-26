@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "everforest",
+  "tokens": {
+    "bg-primary": "#232a2e",
+    "bg-sunken": "#1e2428",
+    "bg-raised": "#323839",
+    "text-primary": "#d3c6aa",
+    "text-subtle": "#b8ae97",
+    "text-muted": "#9c9683",
+    "border-primary": "#6c6b61",
+    "border-muted": "#4c4f4b",
+    "border-secondary": "#383c3c",
+    "accent-primary": "#a7c080",
+    "accent-secondary": "#e67e80",
+    "accent-tertiary": "#7fbbb3",
+    "changed": "#e19a80",
+    "color-error": "#e67e80",
+    "color-success": "#a7c080",
+    "color-warning": "#dbbc7f",
+    "red": "#e67e80",
+    "orange": "#e19a80",
+    "yellow": "#dbbc7f",
+    "green": "#a7c080",
+    "cyan": "#83c092",
+    "blue": "#7fbbb3",
+    "magenta": "#d699b6"
+  }
+}
